@@ -22,7 +22,7 @@
     "epochLength": 21600,
     "feeBuyback": "0x5ce4deb9d89a6613e93b549445871cfe0f9abbeb",
     "feeDevshare": "0xfa0746efc226af0c7f4c0f4d2a1519ff07eaa2ed",
-    "n1Time": 1801440000,
+    "n1Time": null,
     "t0Time": 0,
     "t10Time": 0,
     "t11Time": 0,
