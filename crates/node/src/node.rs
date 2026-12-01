@@ -964,6 +964,9 @@ where
         // Read once: past `baseFeeFloorUntil` a running node still admits the lower fee caps,
         // which then wait under the base fee.
         let base_fee_floor = ctx.chain_spec().base_fee_floor_at(ctx.head().timestamp);
+        // The CLI defaults the pool's own minimum to TIP-1067's floor.
+        pool_config.minimal_protocol_basefee =
+            pool_config.minimal_protocol_basefee.min(base_fee_floor);
         let validator = validator.map(move |mut v| {
             v.set_additional_stateless_validation_fn_opt(additional_stateless_validation.clone());
             v.set_additional_stateful_validation_fn_opt(additional_stateful_validation.clone());
