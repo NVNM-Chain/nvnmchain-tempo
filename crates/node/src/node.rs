@@ -961,6 +961,9 @@ where
             additional_stateless_validation,
             additional_stateful_validation,
         } = self;
+        // Read once: past `baseFeeFloorUntil` a running node still admits the lower fee caps,
+        // which then wait under the base fee.
+        let base_fee_floor = ctx.chain_spec().base_fee_floor_at(ctx.head().timestamp);
         let validator = validator.map(move |mut v| {
             v.set_additional_stateless_validation_fn_opt(additional_stateless_validation.clone());
             v.set_additional_stateful_validation_fn_opt(additional_stateful_validation.clone());
@@ -970,6 +973,7 @@ where
                 max_tempo_authorizations,
                 amm_liquidity_cache.clone(),
             )
+            .with_minimum_fee_cap(u128::from(base_fee_floor))
             .with_disable_fee_amm_check(disable_fee_amm_check)
             .with_address_filter(address_filter.clone())
         });

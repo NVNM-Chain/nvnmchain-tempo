@@ -53,6 +53,13 @@ macro_rules! tempo_genesis_info {
                 /// Wallet the buyback share is paid to, as `fee_devshare`.
                 #[serde(skip_serializing_if = "Option::is_none")]
                 pub fee_buyback: Option<Address>,
+                /// Base fee floor, in attodollars per gas, of the blocks before
+                /// `base_fee_floor_until`: TIP-1067's at most, and set with that time or not at all.
+                #[serde(skip_serializing_if = "Option::is_none")]
+                base_fee_floor: Option<NonZeroU64>,
+                /// Timestamp from which TIP-1067's base fee floor holds.
+                #[serde(skip_serializing_if = "Option::is_none")]
+                base_fee_floor_until: Option<u64>,
                 $(
                     #[doc = concat!("Activation timestamp for the ", stringify!($variant), " hardfork.")]
                     #[serde(skip_serializing_if = "Option::is_none")]
@@ -99,7 +106,17 @@ impl TempoGenesisInfo {
     /// Extract Tempo genesis info from genesis extra_fields. They are consensus-critical yet
     /// outside the genesis hash, so a malformed value or an unknown key is an error, not a default.
     fn extract_from(genesis: &Genesis) -> Result<Self, serde_json::Error> {
-        genesis.config.extra_fields.deserialize_as()
+        let info: Self = genesis.config.extra_fields.deserialize_as()?;
+        let refused = match (info.base_fee_floor, info.base_fee_floor_until) {
+            (Some(floor), Some(_)) if floor.get() > TEMPO_T7_BASE_FEE_FLOOR => {
+                "`baseFeeFloor` is above TIP-1067's floor"
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                "`baseFeeFloor` and `baseFeeFloorUntil` are set together"
+            }
+            _ => return Ok(info),
+        };
+        Err(<serde_json::Error as serde::de::Error>::custom(refused))
     }
 
     pub fn epoch_length(&self) -> Option<NonZeroU64> {
@@ -341,6 +358,14 @@ impl TempoChainSpec {
             .find(|&fork| self.fork(fork).active_at_timestamp(timestamp))
             .unwrap_or_default()
     }
+
+    /// Returns the base fee floor of a block at `timestamp`.
+    pub fn base_fee_floor_at(&self, timestamp: u64) -> u64 {
+        match (self.info.base_fee_floor, self.info.base_fee_floor_until) {
+            (Some(floor), Some(until)) if timestamp < until => floor.get(),
+            _ => TEMPO_T7_BASE_FEE_FLOOR,
+        }
+    }
 }
 
 // Required by reth's e2e-test-utils for integration tests.
@@ -457,10 +482,19 @@ impl EthChainSpec for TempoChainSpec {
                 .inner
                 .base_fee_per_gas
                 .expect("tempo blocks are expected to have a base fee");
-            Some(tempo_t7_next_block_base_fee(
-                parent_base_fee,
-                parent.inner.gas_used,
-            ))
+            // `tempo_t7_next_block_base_fee`, over this chain's floor.
+            Some(
+                TEMPO_T7_BASE_FEE_PARAMS
+                    .next_block_base_fee(
+                        parent.inner.gas_used,
+                        TEMPO_T7_BASE_FEE_GAS_TARGET,
+                        parent_base_fee,
+                    )
+                    .clamp(
+                        self.base_fee_floor_at(target_timestamp),
+                        TEMPO_T7_BASE_FEE_CAP,
+                    ),
+            )
         } else if target_fork.is_t1() {
             Some(TEMPO_T1_BASE_FEE)
         } else {
@@ -548,7 +582,10 @@ impl TempoConsensusSpec for TempoChainSpec {
 mod tests {
     use crate::{
         TempoHardfork,
-        spec::{TEMPO_T1_BASE_FEE, TEMPO_T7_BASE_FEE_CAP, TEMPO_T7_BASE_FEE_FLOOR, TempoHardforks},
+        spec::{
+            TEMPO_T1_BASE_FEE, TEMPO_T7_BASE_FEE_CAP, TEMPO_T7_BASE_FEE_FLOOR,
+            TEMPO_T7_BASE_FEE_GAS_TARGET, TempoHardforks, tempo_t7_next_block_base_fee,
+        },
     };
     use alloy_genesis::Genesis;
     use alloy_primitives::hex;
@@ -710,6 +747,20 @@ mod tests {
         let err = try_from(serde_json::json!({ "chainId": 1234, "t12Time": "0" })).unwrap_err();
         assert!(err.starts_with("invalid type: string"), "{err}");
         assert!(try_from(serde_json::json!({ "chainId": 1234, "t12Time": null })).is_ok());
+        for alone in ["baseFeeFloor", "baseFeeFloorUntil"] {
+            assert_eq!(
+                try_from(serde_json::json!({ "chainId": 1234, alone: 1 })).unwrap_err(),
+                "`baseFeeFloor` and `baseFeeFloorUntil` are set together"
+            );
+        }
+        let above = TEMPO_T7_BASE_FEE_FLOOR + 1;
+        assert_eq!(
+            try_from(
+                serde_json::json!({ "chainId": 1234, "baseFeeFloor": above, "baseFeeFloorUntil": 1 })
+            )
+            .unwrap_err(),
+            "`baseFeeFloor` is above TIP-1067's floor"
+        );
     }
 
     #[test]
@@ -891,6 +942,52 @@ mod tests {
         assert_eq!(
             chainspec.next_block_base_fee(&parent, 11),
             Some(750_000_000)
+        );
+    }
+
+    #[test]
+    fn next_block_base_fee_is_tip_1067s_without_a_genesis_floor() {
+        let chainspec = chainspec_with_t7_at(0);
+        let fees = [
+            TEMPO_T7_BASE_FEE_FLOOR,
+            TEMPO_T7_BASE_FEE_FLOOR + 1,
+            TEMPO_T7_BASE_FEE_CAP / 2,
+            TEMPO_T7_BASE_FEE_CAP,
+        ];
+        for base_fee in fees {
+            for gas_used in [0, TEMPO_T7_BASE_FEE_GAS_TARGET, 30_000_000, 500_000_000] {
+                assert_eq!(
+                    chainspec.next_block_base_fee(&header(1, base_fee, gas_used), 2),
+                    Some(tempo_t7_next_block_base_fee(base_fee, gas_used)),
+                    "{base_fee} {gas_used}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn next_block_base_fee_holds_the_genesis_floor_until_its_end() {
+        let floor = TEMPO_T7_BASE_FEE_FLOOR / 6;
+        let genesis = serde_json::from_value(serde_json::json!({
+            "config": { "chainId": 1234, "t7Time": 0, "baseFeeFloor": floor, "baseFeeFloorUntil": 100 },
+            "alloc": {}
+        }))
+        .unwrap();
+        let chainspec = super::TempoChainSpec::from_genesis(genesis);
+        assert_eq!(chainspec.base_fee_floor_at(99), floor);
+        assert_eq!(chainspec.base_fee_floor_at(100), TEMPO_T7_BASE_FEE_FLOOR);
+
+        // An empty block still lowers the fee under TIP-1067's floor, down to the genesis one.
+        assert_eq!(
+            chainspec.next_block_base_fee(&header(98, TEMPO_T7_BASE_FEE_FLOOR, 0), 99),
+            Some(TEMPO_T7_BASE_FEE_FLOOR * 7 / 8)
+        );
+        let parent = header(98, floor, 0);
+        assert_eq!(chainspec.next_block_base_fee(&parent, 99), Some(floor));
+        // The block at `baseFeeFloorUntil` is back on TIP-1067's floor in one step.
+        assert_eq!(
+            chainspec.next_block_base_fee(&parent, 100),
+            Some(TEMPO_T7_BASE_FEE_FLOOR)
         );
     }
 
