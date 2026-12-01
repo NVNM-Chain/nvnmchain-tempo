@@ -1255,7 +1255,6 @@ mod tests {
                 b256!("9e75f64c317cb551ab22c9c62c5cb52d900cf4fa63940f9e48fa106fbf95945c"),
                 0,
                 Some("wss://rpc.nvnm.mainnet.nvnmchain.io"),
-                // Mainnet splits fees from its first block.
                 NvnmHardfork::N1,
             ),
         ] {
@@ -1273,5 +1272,10 @@ mod tests {
             assert!(spec.network_identity.is_some(), "{id}");
             assert_eq!(spec.default_follow_url(), follow, "{id}");
         }
+        // Mainnet splits fees from 2027-02-01 UTC, once the anchoring replay is done.
+        assert_eq!(
+            super::NVNM_MAINNET.nvnm_hardfork_at(1_801_439_999),
+            NvnmHardfork::Baseline
+        );
     }
 }
