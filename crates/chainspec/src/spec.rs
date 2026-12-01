@@ -8,7 +8,7 @@ use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use alloy_eips::eip7840::BlobParams;
 use alloy_genesis::Genesis;
 use alloy_primitives::{Address, B256, U256};
-use core::num::NonZeroU64;
+use core::{num::NonZeroU64, ops::RangeInclusive};
 use once_cell as _;
 #[cfg(not(feature = "std"))]
 use once_cell::sync::Lazy as LazyLock;
@@ -23,6 +23,11 @@ use std::sync::LazyLock;
 use tempo_hardfork::TempoHardfork;
 use tempo_nvnm_hardfork::NvnmHardfork;
 use tempo_primitives::TempoHeader;
+
+/// The base fee floors a genesis config may name: from a twentieth of TIP-1067's, as that floor is
+/// of its cap, up to it.
+pub const BASE_FEE_FLOOR_BOUNDS: RangeInclusive<u64> =
+    TEMPO_T7_BASE_FEE_FLOOR / 20..=TEMPO_T7_BASE_FEE_FLOOR;
 
 // End-of-block system transactions
 pub const SYSTEM_TX_COUNT: usize = 1;
@@ -54,9 +59,11 @@ macro_rules! tempo_genesis_info {
                 #[serde(skip_serializing_if = "Option::is_none")]
                 pub fee_buyback: Option<Address>,
                 /// Base fee floor, in attodollars per gas, of the blocks before
-                /// `base_fee_floor_until`: TIP-1067's at most, and set with that time or not at all.
+                /// `base_fee_floor_until`: within [`BASE_FEE_FLOOR_BOUNDS`], and set with that time
+                /// or not at all. Blocks already built were priced by it, so a running chain neither
+                /// gains nor edits it; only its end may move, to an earlier time still ahead.
                 #[serde(skip_serializing_if = "Option::is_none")]
-                base_fee_floor: Option<NonZeroU64>,
+                base_fee_floor: Option<u64>,
                 /// Timestamp from which TIP-1067's base fee floor holds.
                 #[serde(skip_serializing_if = "Option::is_none")]
                 base_fee_floor_until: Option<u64>,
@@ -108,11 +115,11 @@ impl TempoGenesisInfo {
     fn extract_from(genesis: &Genesis) -> Result<Self, serde_json::Error> {
         let info: Self = genesis.config.extra_fields.deserialize_as()?;
         let refused = match (info.base_fee_floor, info.base_fee_floor_until) {
-            (Some(floor), Some(_)) if floor.get() > TEMPO_T7_BASE_FEE_FLOOR => {
-                "`baseFeeFloor` is above TIP-1067's floor"
+            (Some(floor), Some(_)) if !BASE_FEE_FLOOR_BOUNDS.contains(&floor) => {
+                alloc::format!("`baseFeeFloor` is not in {BASE_FEE_FLOOR_BOUNDS:?}")
             }
             (Some(_), None) | (None, Some(_)) => {
-                "`baseFeeFloor` and `baseFeeFloorUntil` are set together"
+                "`baseFeeFloor` and `baseFeeFloorUntil` are set together".into()
             }
             _ => return Ok(info),
         };
@@ -362,7 +369,7 @@ impl TempoChainSpec {
     /// Returns the base fee floor of a block at `timestamp`.
     pub fn base_fee_floor_at(&self, timestamp: u64) -> u64 {
         match (self.info.base_fee_floor, self.info.base_fee_floor_until) {
-            (Some(floor), Some(until)) if timestamp < until => floor.get(),
+            (Some(floor), Some(until)) if timestamp < until => floor,
             _ => TEMPO_T7_BASE_FEE_FLOOR,
         }
     }
@@ -753,14 +760,14 @@ mod tests {
                 "`baseFeeFloor` and `baseFeeFloorUntil` are set together"
             );
         }
-        let above = TEMPO_T7_BASE_FEE_FLOOR + 1;
-        assert_eq!(
-            try_from(
-                serde_json::json!({ "chainId": 1234, "baseFeeFloor": above, "baseFeeFloorUntil": 1 })
-            )
-            .unwrap_err(),
-            "`baseFeeFloor` is above TIP-1067's floor"
-        );
+        let bounds = super::BASE_FEE_FLOOR_BOUNDS;
+        for outside in [bounds.start() - 1, bounds.end() + 1] {
+            let config = serde_json::json!({ "chainId": 1234, "baseFeeFloor": outside, "baseFeeFloorUntil": 1 });
+            assert_eq!(
+                try_from(config).unwrap_err(),
+                format!("`baseFeeFloor` is not in {bounds:?}")
+            );
+        }
     }
 
     #[test]

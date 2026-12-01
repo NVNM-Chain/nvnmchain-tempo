@@ -33,7 +33,7 @@ use tempo_chainspec::{
     TempoHardfork,
     cli::TempoHardforkArgs,
     hardfork::NvnmHardfork,
-    spec::{TEMPO_T0_BASE_FEE, TEMPO_T1_BASE_FEE, TEMPO_T7_BASE_FEE_FLOOR},
+    spec::{BASE_FEE_FLOOR_BOUNDS, TEMPO_T0_BASE_FEE, TEMPO_T1_BASE_FEE},
 };
 use tempo_consensus_config::{SigningKey, SigningShare};
 use tempo_contracts::{
@@ -208,12 +208,12 @@ pub(crate) struct GenesisArgs {
     #[arg(long, requires = "fee_devshare")]
     fee_buyback: Option<Address>,
 
-    /// Base fee floor until `--base-fee-floor-until`, TIP-1067's at most.
+    /// Base fee floor, TIP-1067's at most, until `--base-fee-floor-until`.
     #[arg(
         long,
         requires = "base_fee_floor_until",
         value_name = "ATTODOLLARS",
-        value_parser = clap::value_parser!(u64).range(1..=TEMPO_T7_BASE_FEE_FLOOR)
+        value_parser = clap::value_parser!(u64).range(BASE_FEE_FLOOR_BOUNDS)
     )]
     base_fee_floor: Option<u64>,
 
@@ -1280,14 +1280,17 @@ mod tests {
 
         let chainspec = tempo_chainspec::TempoChainSpec::from_genesis(genesis);
         assert_eq!(chainspec.base_fee_floor_at(99), 100_000_000);
-        assert_eq!(chainspec.base_fee_floor_at(100), TEMPO_T7_BASE_FEE_FLOOR);
-        let above = TEMPO_T7_BASE_FEE_FLOOR + 1;
-        let above = format!("--base-fee-floor {above} --base-fee-floor-until 100");
+        let tip_1067s = *BASE_FEE_FLOOR_BOUNDS.end();
+        assert_eq!(chainspec.base_fee_floor_at(100), tip_1067s);
+        let outside = format!(
+            "--base-fee-floor {} --base-fee-floor-until 100",
+            tip_1067s + 1
+        );
         let alone = clap::error::ErrorKind::MissingRequiredArgument;
         for (flags, refused) in [
             ("--base-fee-floor 100000000", alone),
             ("--base-fee-floor-until 100", alone),
-            (above.as_str(), clap::error::ErrorKind::ValueValidation),
+            (outside.as_str(), clap::error::ErrorKind::ValueValidation),
         ] {
             assert_eq!(parse(flags).unwrap_err().kind(), refused, "{flags}");
         }
