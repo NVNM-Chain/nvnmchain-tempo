@@ -27,14 +27,13 @@ use std::{
     collections::BTreeMap,
     iter::{once, repeat_with},
     net::SocketAddr,
-    num::NonZeroU64,
     path::{Path, PathBuf},
 };
 use tempo_chainspec::{
     TempoHardfork,
     cli::TempoHardforkArgs,
     hardfork::NvnmHardfork,
-    spec::{TEMPO_T0_BASE_FEE, TEMPO_T1_BASE_FEE},
+    spec::{TEMPO_T0_BASE_FEE, TEMPO_T1_BASE_FEE, TEMPO_T7_BASE_FEE_FLOOR},
 };
 use tempo_consensus_config::{SigningKey, SigningShare};
 use tempo_contracts::{
@@ -210,8 +209,13 @@ pub(crate) struct GenesisArgs {
     fee_buyback: Option<Address>,
 
     /// Base fee floor until `--base-fee-floor-until`, TIP-1067's at most.
-    #[arg(long, requires = "base_fee_floor_until", value_name = "ATTODOLLARS")]
-    base_fee_floor: Option<NonZeroU64>,
+    #[arg(
+        long,
+        requires = "base_fee_floor_until",
+        value_name = "ATTODOLLARS",
+        value_parser = clap::value_parser!(u64).range(1..=TEMPO_T7_BASE_FEE_FLOOR)
+    )]
+    base_fee_floor: Option<u64>,
 
     /// Timestamp from which TIP-1067's base fee floor holds.
     #[arg(long, requires = "base_fee_floor", value_name = "TIMESTAMP")]
@@ -1276,16 +1280,16 @@ mod tests {
 
         let chainspec = tempo_chainspec::TempoChainSpec::from_genesis(genesis);
         assert_eq!(chainspec.base_fee_floor_at(99), 100_000_000);
-        assert_eq!(
-            chainspec.base_fee_floor_at(100),
-            tempo_chainspec::spec::TEMPO_T7_BASE_FEE_FLOOR
-        );
-        for flag in ["--base-fee-floor 100000000", "--base-fee-floor-until 100"] {
-            assert_eq!(
-                parse(flag).unwrap_err().kind(),
-                clap::error::ErrorKind::MissingRequiredArgument,
-                "{flag}"
-            );
+        assert_eq!(chainspec.base_fee_floor_at(100), TEMPO_T7_BASE_FEE_FLOOR);
+        let above = TEMPO_T7_BASE_FEE_FLOOR + 1;
+        let above = format!("--base-fee-floor {above} --base-fee-floor-until 100");
+        let alone = clap::error::ErrorKind::MissingRequiredArgument;
+        for (flags, refused) in [
+            ("--base-fee-floor 100000000", alone),
+            ("--base-fee-floor-until 100", alone),
+            (above.as_str(), clap::error::ErrorKind::ValueValidation),
+        ] {
+            assert_eq!(parse(flags).unwrap_err().kind(), refused, "{flags}");
         }
     }
 
