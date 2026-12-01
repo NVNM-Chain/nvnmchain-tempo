@@ -1252,7 +1252,7 @@ mod tests {
             (
                 &*super::NVNM_MAINNET,
                 7872,
-                b256!("26fb3c2045935a1f0af8e50784adf3ff3abec7e126cc8746b03c9a8ecac1ecff"),
+                b256!("9e75f64c317cb551ab22c9c62c5cb52d900cf4fa63940f9e48fa106fbf95945c"),
                 0,
                 Some("wss://rpc.nvnm.mainnet.nvnmchain.io"),
                 // Mainnet splits fees from its first block.
