@@ -108,7 +108,7 @@ mod tests {
         storage::{ContractStorage, StorageCtx, hashmap::HashMapStorageProvider},
         test_util::{TIP20Setup, assert_full_coverage, check_selector_coverage, revert_bytes},
         tip_fee_manager::{
-            FeeManagerError,
+            FeeManagerError, FeeManagerEvent,
             amm::{M, MIN_LIQUIDITY, N, PoolKey, SCALE},
         },
     };
@@ -366,6 +366,10 @@ mod tests {
             fee_manager.call(&calldata, next)?;
             let accepted = [devshare, next, Address::ZERO, Address::ZERO];
             assert_eq!(wallets(&mut fee_manager)?, accepted);
+            fee_manager.assert_emitted_events(vec![
+                FeeManagerEvent::fee_wallet_proposed(buyback, next),
+                FeeManagerEvent::fee_wallet_set(buyback, next),
+            ]);
             Ok(())
         })
     }

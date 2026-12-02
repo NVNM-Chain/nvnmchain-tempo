@@ -1306,11 +1306,12 @@ mod tests {
                 FeeManagerEvent::fee_wallet_set(devshare, next),
             ]);
             assert_eq!(fee_manager.fee_wallets()?, [Some(next), Some(buyback)]);
-            // The wallet it replaced has no say any more.
+            // The wallet it replaced has no say any more, and the proposal is spent.
             assert_eq!(
                 fee_manager.propose_fee_wallet(devshare, stranger),
                 refused()
             );
+            assert_eq!(fee_manager.accept_fee_wallet(next), refused());
 
             fee_manager.set_validator_token(
                 validator,
