@@ -20,10 +20,16 @@ impl Precompile for TipFeeManager {
             return err;
         }
 
-        // NVNM: `claimFeeShares` does not exist before N1.
-        if selector_from_calldata(calldata) == Some(IFeeManager::claimFeeSharesCall::SELECTOR)
-            && !self.storage.nvnm_hardfork().is_n1()
-        {
+        // NVNM: `claimFeeShares` does not exist before N1, nor the wallet functions before N2.
+        let nvnm = self.storage.nvnm_hardfork();
+        let missing = selector_from_calldata(calldata).is_some_and(|selector| match selector {
+            IFeeManager::claimFeeSharesCall::SELECTOR => !nvnm.is_n1(),
+            IFeeManager::feeWalletsCall::SELECTOR
+            | IFeeManager::proposeFeeWalletCall::SELECTOR
+            | IFeeManager::acceptFeeWalletCall::SELECTOR => !nvnm.is_n2(),
+            _ => false,
+        });
+        if missing {
             return unknown_selector_result(calldata);
         }
 
@@ -35,6 +41,15 @@ impl Precompile for TipFeeManager {
                     userTokens(call) => view(call, |c| self.user_tokens(c)),
                     validatorTokens(call) => view(call, |c| self.get_validator_token(c.validator)),
                     collectedFees(call) => view(call, |c| self.collected_fees[c.validator][c.token].read()),
+                    feeWallets(call) => view(call, |_| {
+                        let [devshare, buyback] = self.fee_wallets()?.map(Option::unwrap_or_default);
+                        Ok(IFeeManager::feeWalletsReturn {
+                            devshare,
+                            buyback,
+                            proposedDevshare: self.devshare_proposed.read()?,
+                            proposedBuyback: self.buyback_proposed.read()?,
+                        })
+                    }),
 
                     // IFeeManager mutate functions
                     setValidatorToken(call) => mutate(call, msg_sender, |sender, c| {
@@ -45,7 +60,9 @@ impl Precompile for TipFeeManager {
                     distributeFees(call) => mutate(call, msg_sender, |_, c| {
                         self.distribute_fees(c.validator, c.token)
                     }),
-                    claimFeeShares(call) => mutate(call, msg_sender, |_, c| self.claim_fee_shares(c.token))
+                    claimFeeShares(call) => mutate(call, msg_sender, |_, c| self.claim_fee_shares(c.token)),
+                    proposeFeeWallet(call) => mutate(call, msg_sender, |sender, c| self.propose_fee_wallet(sender, c.wallet)),
+                    acceptFeeWallet(call) => mutate(call, msg_sender, |sender, _| self.accept_fee_wallet(sender))
 
                 }
                 ITIPFeeAMM::ITIPFeeAMMCalls {
@@ -326,24 +343,59 @@ mod tests {
     }
 
     #[test]
-    fn test_tip_fee_manager_selector_coverage() -> eyre::Result<()> {
-        let claim = IFeeManager::claimFeeSharesCall {
-            token: Address::ZERO,
-        }
-        .abi_encode();
+    fn test_fee_wallet_handover() -> eyre::Result<()> {
         let mut storage = HashMapStorageProvider::new(1);
+        storage.set_nvnm_hardfork(NvnmHardfork::N2);
+        let [devshare, buyback, next] = [(); 3].map(|_| Address::random());
+        storage.set_fee_wallets(devshare, buyback);
         StorageCtx::enter(&mut storage, || {
-            let result = TipFeeManager::new().call(&claim, Address::ZERO);
-            let decoded = UnknownFunctionSelector::abi_decode(revert_bytes(&result))?;
-            assert_eq!(
-                decoded.selector.as_slice(),
-                &IFeeManager::claimFeeSharesCall::SELECTOR
-            );
-            eyre::Ok(())
-        })?;
+            let mut fee_manager = TipFeeManager::new();
+            // The two wallets, then the two proposed for them.
+            let wallets = |fee_manager: &mut TipFeeManager| {
+                let calldata = IFeeManager::feeWalletsCall {}.abi_encode();
+                let result = fee_manager.call(&calldata, Address::ZERO)?;
+                eyre::Ok(<[Address; 4]>::abi_decode(result.bytes())?)
+            };
 
-        // NVNM: `claimFeeShares` exists from N1.
-        storage.set_nvnm_hardfork(NvnmHardfork::N1);
+            let calldata = IFeeManager::proposeFeeWalletCall { wallet: next }.abi_encode();
+            fee_manager.call(&calldata, buyback)?;
+            let proposed = [devshare, buyback, Address::ZERO, next];
+            assert_eq!(wallets(&mut fee_manager)?, proposed);
+
+            let calldata = IFeeManager::acceptFeeWalletCall {}.abi_encode();
+            fee_manager.call(&calldata, next)?;
+            let accepted = [devshare, next, Address::ZERO, Address::ZERO];
+            assert_eq!(wallets(&mut fee_manager)?, accepted);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn test_tip_fee_manager_selector_coverage() -> eyre::Result<()> {
+        let claim = IFeeManager::claimFeeSharesCall::SELECTOR;
+        let wallets = [
+            IFeeManager::feeWalletsCall::SELECTOR,
+            IFeeManager::proposeFeeWalletCall::SELECTOR,
+            IFeeManager::acceptFeeWalletCall::SELECTOR,
+        ];
+        let mut storage = HashMapStorageProvider::new(1);
+        let all = [&[claim][..], &wallets].concat();
+        for (fork, missing) in [
+            (NvnmHardfork::Baseline, &all[..]),
+            (NvnmHardfork::N1, &wallets[..]),
+        ] {
+            storage.set_nvnm_hardfork(fork);
+            StorageCtx::enter(&mut storage, || {
+                for selector in missing {
+                    let result = TipFeeManager::new().call(selector, Address::ZERO);
+                    let decoded = UnknownFunctionSelector::abi_decode(revert_bytes(&result))?;
+                    assert_eq!(decoded.selector.as_slice(), selector, "{fork:?}");
+                }
+                eyre::Ok(())
+            })?;
+        }
+
+        storage.set_nvnm_hardfork(NvnmHardfork::N2);
         StorageCtx::enter(&mut storage, || {
             let mut fee_manager = TipFeeManager::new();
 
