@@ -213,6 +213,53 @@ async fn test_t7_floor_base_fee_transaction_succeeds_after_low_activity() -> eyr
     Ok(())
 }
 
+/// A genesis `baseFeeFloor` under TIP-1067's is where the base fee settles and what the pool
+/// admits.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_genesis_base_fee_floor_transaction_succeeds_after_low_activity() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let floor = TEMPO_T7_BASE_FEE_FLOOR / 6;
+    let mut genesis: serde_json::Value =
+        serde_json::from_str(include_str!("../assets/test-genesis.json"))?;
+    genesis["config"]["baseFeeFloor"] = floor.into();
+    genesis["config"]["baseFeeFloorUntil"] = u64::MAX.into();
+    let setup = crate::utils::TestNodeBuilder::new()
+        .with_genesis(serde_json::to_string(&genesis)?)
+        .build_http_only()
+        .await?;
+    let provider = ProviderBuilder::new()
+        .wallet(test_signer(0))
+        .connect_http(setup.http_url);
+
+    poll_until(
+        "base fee to decay to the genesis floor under low activity",
+        || async {
+            let block = provider
+                .get_block_by_number(BlockNumberOrTag::Latest)
+                .await?
+                .expect("Could not get latest block");
+            Ok((block.header.base_fee_per_gas == Some(floor)).then_some(()))
+        },
+    )
+    .await?;
+
+    let token = ITIP20::new(PATH_USD_ADDRESS, provider.clone());
+    let receipt = token
+        .transfer(Address::random(), U256::ONE)
+        .gas_price(u128::from(floor))
+        .gas(1_000_000)
+        .send()
+        .await?
+        .successful_receipt()
+        .await
+        .wrap_err("a transaction priced at the genesis floor should succeed")?;
+
+    assert_eq!(receipt.effective_gas_price(), u128::from(floor));
+
+    Ok(())
+}
+
 /// Admission must retain floor-priced transactions through a temporary base-fee spike.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_t7_floor_transaction_queued_through_base_fee_spike() -> eyre::Result<()> {

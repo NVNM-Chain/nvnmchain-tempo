@@ -33,7 +33,7 @@ use tempo_chainspec::{
     TempoHardfork,
     cli::TempoHardforkArgs,
     hardfork::NvnmHardfork,
-    spec::{TEMPO_T0_BASE_FEE, TEMPO_T1_BASE_FEE},
+    spec::{BASE_FEE_FLOOR_BOUNDS, TEMPO_T0_BASE_FEE, TEMPO_T1_BASE_FEE},
 };
 use tempo_consensus_config::{SigningKey, SigningShare};
 use tempo_contracts::{
@@ -207,6 +207,19 @@ pub(crate) struct GenesisArgs {
     /// Wallet the fee split's buyback share is paid to.
     #[arg(long, requires = "fee_devshare")]
     fee_buyback: Option<Address>,
+
+    /// Base fee floor, TIP-1067's at most, until `--base-fee-floor-until`.
+    #[arg(
+        long,
+        requires = "base_fee_floor_until",
+        value_name = "ATTODOLLARS",
+        value_parser = clap::value_parser!(u64).range(BASE_FEE_FLOOR_BOUNDS)
+    )]
+    base_fee_floor: Option<u64>,
+
+    /// Timestamp from which TIP-1067's base fee floor holds.
+    #[arg(long, requires = "base_fee_floor", value_name = "TIMESTAMP")]
+    base_fee_floor_until: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -611,6 +624,14 @@ impl GenesisArgs {
             chain_config
                 .extra_fields
                 .insert_value("feeBuyback".to_string(), buyback)?;
+        }
+        if let (Some(floor), Some(until)) = (self.base_fee_floor, self.base_fee_floor_until) {
+            chain_config
+                .extra_fields
+                .insert_value("baseFeeFloor".to_string(), floor)?;
+            chain_config
+                .extra_fields
+                .insert_value("baseFeeFloorUntil".to_string(), until)?;
         }
         let mut extra_data = Bytes::from_static(b"tempo-genesis");
 
@@ -1251,6 +1272,28 @@ mod tests {
                 .kind(),
             clap::error::ErrorKind::MissingRequiredArgument
         );
+    }
+
+    #[tokio::test]
+    async fn base_fee_floor_flags_reach_the_genesis_config() {
+        let genesis = generate("--base-fee-floor 100000000 --base-fee-floor-until 100").await;
+
+        let chainspec = tempo_chainspec::TempoChainSpec::from_genesis(genesis);
+        assert_eq!(chainspec.base_fee_floor_at(99), 100_000_000);
+        let tip_1067s = *BASE_FEE_FLOOR_BOUNDS.end();
+        assert_eq!(chainspec.base_fee_floor_at(100), tip_1067s);
+        let outside = format!(
+            "--base-fee-floor {} --base-fee-floor-until 100",
+            tip_1067s + 1
+        );
+        let alone = clap::error::ErrorKind::MissingRequiredArgument;
+        for (flags, refused) in [
+            ("--base-fee-floor 100000000", alone),
+            ("--base-fee-floor-until 100", alone),
+            (outside.as_str(), clap::error::ErrorKind::ValueValidation),
+        ] {
+            assert_eq!(parse(flags).unwrap_err().kind(), refused, "{flags}");
+        }
     }
 
     #[test]

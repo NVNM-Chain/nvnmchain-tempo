@@ -44,7 +44,11 @@ use reth_transaction_pool::{
     blobstore::InMemoryBlobStore, error::InvalidPoolTransactionError,
 };
 use std::{path::PathBuf, sync::Arc};
-use tempo_chainspec::{TempoConsensusSpec, hardfork::TempoHardfork, spec::TempoChainSpec};
+use tempo_chainspec::{
+    TempoConsensusSpec,
+    hardfork::TempoHardfork,
+    spec::{TEMPO_T7_BASE_FEE_FLOOR, TempoChainSpec},
+};
 use tempo_evm::{TempoEvmConfig, consensus::TempoConsensus};
 use tempo_payload_builder::{TempoPayloadBuilder, TempoPayloadBuilderConfig};
 use tempo_payload_types::{
@@ -961,6 +965,13 @@ where
             additional_stateless_validation,
             additional_stateful_validation,
         } = self;
+        // Read once: past `baseFeeFloorUntil` a running node still admits the lower fee caps,
+        // which then wait under the base fee.
+        let base_fee_floor = ctx.chain_spec().base_fee_floor_at(ctx.head().timestamp);
+        // The CLI defaults the pool's own minimum to TIP-1067's floor, which the chain's replaces.
+        if pool_config.minimal_protocol_basefee == TEMPO_T7_BASE_FEE_FLOOR {
+            pool_config.minimal_protocol_basefee = base_fee_floor;
+        }
         let validator = validator.map(move |mut v| {
             v.set_additional_stateless_validation_fn_opt(additional_stateless_validation.clone());
             v.set_additional_stateful_validation_fn_opt(additional_stateful_validation.clone());
@@ -970,6 +981,7 @@ where
                 max_tempo_authorizations,
                 amm_liquidity_cache.clone(),
             )
+            .with_minimum_fee_cap(u128::from(base_fee_floor))
             .with_disable_fee_amm_check(disable_fee_amm_check)
             .with_address_filter(address_filter.clone())
         });

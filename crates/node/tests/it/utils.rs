@@ -294,7 +294,7 @@ use std::{
 use tempo_alloy::{TempoNetwork, rpc::TempoTransactionReceipt};
 use tempo_chainspec::{
     hardfork::{TempoHardfork, TempoHardforks},
-    spec::{TEMPO_T1_BASE_FEE, TempoChainSpec},
+    spec::{TEMPO_T1_BASE_FEE, TEMPO_T7_BASE_FEE_FLOOR, TempoChainSpec},
 };
 use tempo_contracts::precompiles::{
     IRolesAuth,
@@ -697,6 +697,8 @@ impl TestNodeBuilder {
             .with_rpc_modifier(move |rpc| rpc.with_http_api(http_api.clone()))
             .with_node_config_modifier(|mut config| {
                 config.txpool.max_account_slots = usize::MAX;
+                // As the CLI's defaults set it.
+                config.txpool.minimal_protocol_basefee = TEMPO_T7_BASE_FEE_FLOOR;
                 config
             })
             .build_single()
