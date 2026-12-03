@@ -45,9 +45,12 @@ macro_rules! tempo_genesis_info {
                 /// Activation timestamp for the N1 NVNM fork.
                 #[serde(skip_serializing_if = "Option::is_none")]
                 n1_time: Option<u64>,
+                /// Activation timestamp for the N2 NVNM fork.
+                #[serde(skip_serializing_if = "Option::is_none")]
+                n2_time: Option<u64>,
                 /// Wallet NVNM's `claimFeeShares` pays the devshare share to. Claims already
-                /// executed depend on it, so from N1 it is neither added nor edited: a fork
-                /// names another.
+                /// executed depend on it, so from N1 it is neither added nor edited: from N2
+                /// the wallet changes with FeeManager's `proposeFeeWallet`.
                 #[serde(skip_serializing_if = "Option::is_none")]
                 pub fee_devshare: Option<Address>,
                 /// Wallet the buyback share is paid to, as `fee_devshare`.
@@ -768,9 +771,12 @@ mod tests {
             )
         };
 
-        let chainspec = genesis(serde_json::json!({ "chainId": 1234, "n1Time": 100 }));
+        let chainspec =
+            genesis(serde_json::json!({ "chainId": 1234, "n1Time": 100, "n2Time": 200 }));
         assert_eq!(chainspec.nvnm_hardfork_at(99), NvnmHardfork::Baseline);
         assert_eq!(chainspec.nvnm_hardfork_at(100), NvnmHardfork::N1);
+        assert_eq!(chainspec.nvnm_hardfork_at(199), NvnmHardfork::N1);
+        assert_eq!(chainspec.nvnm_hardfork_at(200), NvnmHardfork::N2);
         // `Baseline` is no fork, so `tempo_forkSchedule` does not list it.
         assert!(
             reth_chainspec::Hardforks::forks_iter(&chainspec)
@@ -1230,9 +1236,9 @@ mod tests {
     /// genesis.
     #[test]
     fn nvnm_chains_match_the_live_networks() {
-        use alloy_primitives::b256;
+        use alloy_primitives::{address, b256};
 
-        for (spec, id, genesis, t12, follow, lane) in [
+        for (spec, id, genesis, t12, follow, lane, fee_wallets) in [
             (
                 &*super::NVNM_CANARY,
                 787222,
@@ -1240,6 +1246,10 @@ mod tests {
                 1_792_742_400,
                 Some("wss://ws.nvnm.canary.mantrachain.dev"),
                 NvnmHardfork::N1,
+                [
+                    address!("7e88e02915ecf8745AA3ff02b02B02115489a66E"),
+                    address!("EAD07Fc03C4F409298F030Cf27d2850563F46Dcc"),
+                ],
             ),
             (
                 &*super::NVNM_TESTNET,
@@ -1248,6 +1258,10 @@ mod tests {
                 1_793_260_800,
                 Some("wss://ws.nvnm.testnet.nvnmchain.io"),
                 NvnmHardfork::N1,
+                [
+                    address!("42bEa10B48f323b22A2BbD1Ab97604e6f5D5Aa3E"),
+                    address!("9FeF2E32e52b17E7d7Baf49eEBae9538bEcf2118"),
+                ],
             ),
             (
                 &*super::NVNM_MAINNET,
@@ -1257,6 +1271,10 @@ mod tests {
                 Some("wss://rpc.nvnm.mainnet.nvnmchain.io"),
                 // No fee split until a release schedules N1.
                 NvnmHardfork::Baseline,
+                [
+                    address!("fa0746efc226af0c7f4c0f4d2a1519ff07eaa2ed"),
+                    address!("5ce4deb9d89a6613e93b549445871cfe0f9abbeb"),
+                ],
             ),
         ] {
             assert_eq!(spec.chain().id(), id);
@@ -1270,6 +1288,12 @@ mod tests {
             assert_eq!(spec.info.fork_time(TempoHardfork::T12), Some(t12), "{id}");
             assert_eq!(spec.info.fork_time(TempoHardfork::T13), None, "{id}");
             assert_eq!(spec.nvnm_hardfork_at(u64::MAX), lane, "{id}");
+            // Devshare, then buyback: block 0's hash does not cover them.
+            assert_eq!(
+                [spec.info.fee_devshare, spec.info.fee_buyback],
+                fee_wallets.map(Some),
+                "{id}"
+            );
             assert!(spec.network_identity.is_some(), "{id}");
             assert_eq!(spec.default_follow_url(), follow, "{id}");
         }

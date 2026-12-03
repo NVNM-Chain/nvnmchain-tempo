@@ -41,6 +41,18 @@ pub struct TipFeeManager {
     /// NVNM: buyback's share, as `devshare_fees`.
     #[slot("nvnm.fee-split.buyback")]
     buyback_fees: Mapping<Address, U256>,
+    /// NVNM: wallet paid `devshare_fees` from N2; while empty, the genesis config's is paid.
+    #[slot("nvnm.fee-split.devshare.wallet")]
+    devshare_wallet: Address,
+    /// NVNM: buyback's, as `devshare_wallet`.
+    #[slot("nvnm.fee-split.buyback.wallet")]
+    buyback_wallet: Address,
+    /// NVNM: devshare's proposed next wallet, cleared once it calls `acceptFeeWallet`.
+    #[slot("nvnm.fee-split.devshare.wallet.proposed")]
+    devshare_proposed: Address,
+    /// NVNM: buyback's, as `devshare_proposed`.
+    #[slot("nvnm.fee-split.buyback.wallet.proposed")]
+    buyback_proposed: Address,
 
     // WARNING(rusowsky): transient storage slots must always be placed at the very end until the `contract`
     // macro is refactored and has 2 independent layouts (persistent and transient).
@@ -344,19 +356,17 @@ impl TipFeeManager {
         Ok(())
     }
 
-    /// Pays the devshare and buyback shares held in `token` to the wallets the genesis config
-    /// names, as [`Self::distribute_fees`] pays a validator. Anyone may call it.
+    /// Pays the devshare and buyback shares held in `token` to their wallets, as
+    /// [`Self::distribute_fees`] pays a validator. Anyone may call it.
     ///
     /// # Errors
     /// - `InvalidToken` — `token` does not have a valid TIP-20 prefix
-    /// - `FeeWalletNotSet` — a share is held and the config names no wallet for it
+    /// - `FeeWalletNotSet` — a share is held and has no wallet
     pub fn claim_fee_shares(&mut self, token: Address) -> Result<()> {
         // As in `distribute_fees`: the share slots were created for free.
         StorageCtx.set_tip1060_storage_credit_minting(false);
 
-        let wallets = self
-            .storage
-            .with_block_env(|block| [block.ext.fee_devshare, block.ext.fee_buyback]);
+        let wallets = self.fee_wallets()?;
         let held = [
             self.devshare_fees[token].read()?,
             self.buyback_fees[token].read()?,
@@ -372,6 +382,70 @@ impl TipFeeManager {
         }
         self.devshare_fees[token].write(U256::ZERO)?;
         self.buyback_fees[token].write(U256::ZERO)
+    }
+
+    /// Returns the wallets the devshare and buyback shares are paid to: the genesis config's,
+    /// or from NVNM's N2 the successor that last called `acceptFeeWallet`.
+    fn fee_wallets(&self) -> Result<[Option<Address>; 2]> {
+        let mut wallets = self
+            .storage
+            .with_block_env(|block| [block.ext.fee_devshare, block.ext.fee_buyback]);
+        if self.storage.nvnm_hardfork().is_n2() {
+            let accepted = [self.devshare_wallet.read()?, self.buyback_wallet.read()?];
+            for (wallet, accepted) in wallets.iter_mut().zip(accepted) {
+                if !accepted.is_zero() {
+                    *wallet = Some(accepted);
+                }
+            }
+        }
+        Ok(wallets)
+    }
+
+    /// Proposes `wallet` to succeed `sender` in each of the two shares that `sender` is paid;
+    /// zero withdraws the proposal. The shares move when `wallet` accepts.
+    ///
+    /// # Errors
+    /// - `NotFeeWallet` — `sender` is paid neither share
+    pub fn propose_fee_wallet(&mut self, sender: Address, wallet: Address) -> Result<()> {
+        let [devshare, buyback] = self.fee_wallets()?.map(|paid| paid == Some(sender));
+        if !devshare && !buyback {
+            return Err(FeeManagerError::not_fee_wallet().into());
+        }
+        if devshare {
+            self.devshare_proposed.write(wallet)?;
+        }
+        if buyback {
+            self.buyback_proposed.write(wallet)?;
+        }
+        self.emit_event(FeeManagerEvent::fee_wallet_proposed(sender, wallet))
+    }
+
+    /// Makes `sender` the wallet of each share [`Self::propose_fee_wallet`] proposed it for.
+    ///
+    /// # Errors
+    /// - `NotFeeWallet` — `sender` is proposed for neither share
+    pub fn accept_fee_wallet(&mut self, sender: Address) -> Result<()> {
+        let [was_devshare, was_buyback] = self.fee_wallets()?.map(Option::unwrap_or_default);
+        // An empty slot proposes nobody, not the zero address that system transactions come from.
+        let [devshare, buyback] = [
+            self.devshare_proposed.read()?,
+            self.buyback_proposed.read()?,
+        ]
+        .map(|proposed| !proposed.is_zero() && proposed == sender);
+        if !devshare && !buyback {
+            return Err(FeeManagerError::not_fee_wallet().into());
+        }
+        if devshare {
+            self.devshare_wallet.write(sender)?;
+            self.devshare_proposed.write(Address::ZERO)?;
+            self.emit_event(FeeManagerEvent::fee_wallet_set(was_devshare, sender))?;
+        }
+        if buyback {
+            self.buyback_wallet.write(sender)?;
+            self.buyback_proposed.write(Address::ZERO)?;
+            self.emit_event(FeeManagerEvent::fee_wallet_set(was_buyback, sender))?;
+        }
+        Ok(())
     }
 
     /// Reads the stored fee token preference for a user.
@@ -1196,6 +1270,85 @@ mod tests {
             }
             assert_eq!(fee_manager.devshare_fees[token].read()?, U256::ZERO);
             assert_eq!(fee_manager.buyback_fees[token].read()?, U256::ZERO);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn test_n2_fee_wallet_hands_on_to_one_that_accepts() -> eyre::Result<()> {
+        let mut storage = HashMapStorageProvider::new(1);
+        storage.set_nvnm_hardfork(NvnmHardfork::N2);
+        let [admin, validator, devshare, buyback, next, stranger] =
+            [(); 6].map(|_| Address::random());
+        storage.set_fee_wallets(devshare, buyback);
+        let refused = || Err(TempoPrecompileError::from(FeeManagerError::not_fee_wallet()));
+
+        StorageCtx::enter(&mut storage, || {
+            let token = TIP20Setup::create("Test", "TST", admin)
+                .with_issuer(admin)
+                .with_mint(TIP_FEE_MANAGER_ADDRESS, U256::from(6001))
+                .apply()?
+                .address();
+            let mut fee_manager = TipFeeManager::new();
+            // Until a successor accepts, the wallets are the config's, and only they propose one.
+            assert_eq!(fee_manager.fee_wallets()?, [Some(devshare), Some(buyback)]);
+            assert_eq!(fee_manager.propose_fee_wallet(stranger, next), refused());
+            // Nobody is proposed yet: not the zero address either, which sends system transactions.
+            for sender in [next, Address::ZERO] {
+                assert_eq!(fee_manager.accept_fee_wallet(sender), refused());
+            }
+
+            fee_manager.propose_fee_wallet(devshare, next)?;
+            assert_eq!(fee_manager.accept_fee_wallet(stranger), refused());
+            fee_manager.accept_fee_wallet(next)?;
+            fee_manager.assert_emitted_events(vec![
+                FeeManagerEvent::fee_wallet_proposed(devshare, next),
+                FeeManagerEvent::fee_wallet_set(devshare, next),
+            ]);
+            assert_eq!(fee_manager.fee_wallets()?, [Some(next), Some(buyback)]);
+            // The wallet it replaced has no say any more, and the proposal is spent.
+            assert_eq!(
+                fee_manager.propose_fee_wallet(devshare, stranger),
+                refused()
+            );
+            assert_eq!(fee_manager.accept_fee_wallet(next), refused());
+
+            fee_manager.set_validator_token(
+                validator,
+                IFeeManager::setValidatorTokenCall { token },
+                Address::random(),
+            )?;
+            fee_manager.collect_fee_post_tx(
+                Address::random(),
+                U256::from(6001),
+                U256::ZERO,
+                token,
+                validator,
+            )?;
+            fee_manager.claim_fee_shares(token)?;
+            for (wallet, paid) in [(devshare, 0), (next, 1500), (buyback, 1500)] {
+                let balance = TIP20Token::from_address(token)?
+                    .balance_of(ITIP20::balanceOfCall { account: wallet })?;
+                assert_eq!(balance, U256::from(paid));
+            }
+
+            // Zero withdraws a proposal, and a wallet paid both shares hands on both.
+            fee_manager.propose_fee_wallet(buyback, stranger)?;
+            fee_manager.propose_fee_wallet(buyback, Address::ZERO)?;
+            assert_eq!(fee_manager.accept_fee_wallet(stranger), refused());
+            fee_manager.propose_fee_wallet(buyback, next)?;
+            fee_manager.accept_fee_wallet(next)?;
+            fee_manager.propose_fee_wallet(next, stranger)?;
+            fee_manager.accept_fee_wallet(stranger)?;
+            assert_eq!(fee_manager.fee_wallets()?, [Some(stranger); 2]);
+            eyre::Ok(())
+        })?;
+
+        // Before N2 the state is not read, so earlier blocks execute as they did.
+        storage.set_nvnm_hardfork(NvnmHardfork::N1);
+        StorageCtx::enter(&mut storage, || {
+            let wallets = TipFeeManager::new().fee_wallets()?;
+            assert_eq!(wallets, [Some(devshare), Some(buyback)]);
             Ok(())
         })
     }

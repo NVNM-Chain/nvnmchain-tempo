@@ -200,6 +200,10 @@ pub(crate) struct GenesisArgs {
     #[arg(long, value_name = "TIMESTAMP")]
     n1_time: Option<u64>,
 
+    /// N2 activation timestamp (N1's by default).
+    #[arg(long, value_name = "TIMESTAMP")]
+    n2_time: Option<u64>,
+
     /// Wallet the fee split's devshare share is paid to.
     #[arg(long, requires = "fee_buyback")]
     fee_devshare: Option<Address>,
@@ -604,6 +608,15 @@ impl GenesisArgs {
         chain_config
             .extra_fields
             .insert_value("n1Time".to_string(), n1_time)?;
+        // Not told its own time, a fork starts with the one before it.
+        let n2_time = self.n2_time.or_else(|| {
+            self.nvnm_hardfork
+                .is_none_or(|latest| latest.is_n2())
+                .then_some(n1_time.unwrap_or(0))
+        });
+        chain_config
+            .extra_fields
+            .insert_value("n2Time".to_string(), n2_time)?;
         if let (Some(devshare), Some(buyback)) = (self.fee_devshare, self.fee_buyback) {
             chain_config
                 .extra_fields
@@ -1220,8 +1233,10 @@ mod tests {
     #[tokio::test]
     async fn nvnm_forks_start_at_genesis_unless_told_otherwise() {
         for (flags, before, from) in [
-            ("", NvnmHardfork::N1, NvnmHardfork::N1),
-            ("--n1-time 100", NvnmHardfork::Baseline, NvnmHardfork::N1),
+            ("", NvnmHardfork::N2, NvnmHardfork::N2),
+            ("--n1-time 100", NvnmHardfork::Baseline, NvnmHardfork::N2),
+            ("--n2-time 100", NvnmHardfork::N1, NvnmHardfork::N2),
+            ("--nvnm-hardfork n1", NvnmHardfork::N1, NvnmHardfork::N1),
             (
                 "--nvnm-hardfork baseline",
                 NvnmHardfork::Baseline,

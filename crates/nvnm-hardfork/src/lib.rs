@@ -58,5 +58,9 @@ nvnm_hardfork!(
         /// apart from the validators' ledger, pays the two on `claimFeeShares`, and closes the
         /// validators' payouts.
         N1,
+        /// FeeManager keeps the devshare and buyback wallets in its state, starting from the
+        /// genesis config's. A wallet names its successor with `proposeFeeWallet`, and the
+        /// successor takes over when it calls `acceptFeeWallet`.
+        N2,
     }
 );
