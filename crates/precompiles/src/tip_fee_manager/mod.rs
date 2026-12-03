@@ -41,16 +41,16 @@ pub struct TipFeeManager {
     /// NVNM: buyback's share, as `devshare_fees`.
     #[slot("nvnm.fee-split.buyback")]
     buyback_fees: Mapping<Address, U256>,
-    /// NVNM: the wallet that last accepted `devshare_fees`, empty until one does.
+    /// NVNM: wallet paid `devshare_fees` from N2; while empty, the genesis config's is paid.
     #[slot("nvnm.fee-split.devshare.wallet")]
     devshare_wallet: Address,
     /// NVNM: buyback's, as `devshare_wallet`.
     #[slot("nvnm.fee-split.buyback.wallet")]
     buyback_wallet: Address,
-    /// NVNM: the wallet proposed to succeed devshare's, until it accepts.
+    /// NVNM: devshare's proposed next wallet, cleared once it calls `acceptFeeWallet`.
     #[slot("nvnm.fee-split.devshare.wallet.proposed")]
     devshare_proposed: Address,
-    /// NVNM: the wallet proposed to succeed buyback's, as `devshare_proposed`.
+    /// NVNM: buyback's, as `devshare_proposed`.
     #[slot("nvnm.fee-split.buyback.wallet.proposed")]
     buyback_proposed: Address,
 
@@ -384,8 +384,8 @@ impl TipFeeManager {
         self.buyback_fees[token].write(U256::ZERO)
     }
 
-    /// Returns the wallets the devshare and buyback shares are paid to: from NVNM's N2 the
-    /// ones that accepted them, else the genesis config's.
+    /// Returns the wallets the devshare and buyback shares are paid to: the genesis config's,
+    /// or from NVNM's N2 the successor that last called `acceptFeeWallet`.
     fn fee_wallets(&self) -> Result<[Option<Address>; 2]> {
         let mut wallets = self
             .storage

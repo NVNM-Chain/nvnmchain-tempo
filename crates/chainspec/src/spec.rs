@@ -50,7 +50,7 @@ macro_rules! tempo_genesis_info {
                 n2_time: Option<u64>,
                 /// Wallet NVNM's `claimFeeShares` pays the devshare share to. Claims already
                 /// executed depend on it, so from N1 it is neither added nor edited: from N2
-                /// the wallet hands on in the FeeManager.
+                /// the wallet changes with FeeManager's `proposeFeeWallet`.
                 #[serde(skip_serializing_if = "Option::is_none")]
                 pub fee_devshare: Option<Address>,
                 /// Wallet the buyback share is paid to, as `fee_devshare`.

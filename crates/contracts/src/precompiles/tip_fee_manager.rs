@@ -36,9 +36,9 @@ crate::sol! {
         function claimFeeShares(address token) external;
         /// NVNM, from N2: the two shares' wallets, then the wallets proposed for them.
         function feeWallets() external view returns (address devshare, address buyback, address proposedDevshare, address proposedBuyback);
-        /// NVNM, from N2: the caller proposes `wallet` for the shares it is paid.
+        /// NVNM, from N2: the caller, a fee wallet, proposes `wallet` as its successor.
         function proposeFeeWallet(address wallet) external;
-        /// NVNM, from N2: the caller takes over the shares it is proposed for.
+        /// NVNM, from N2: the caller, a proposed successor, becomes the fee wallet.
         function acceptFeeWallet() external;
         // NOTE: collectFeePreTx is a protocol-internal function called directly by the
         // execution handler, not exposed via the dispatch interface.
