@@ -14128,6 +14128,7 @@ dependencies = [
  "tar",
  "tempfile",
  "tempo-alloy",
+ "tempo-anchoring-index",
  "tempo-chainspec",
  "tempo-consensus",
  "tempo-consensus-config",
@@ -14205,6 +14206,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "tempo-anchoring-index"
+version = "1.19.2"
+dependencies = [
+ "alloy-consensus",
+ "alloy-primitives",
+ "clap",
+ "eyre",
+ "futures",
+ "jsonrpsee",
+ "reth-ethereum",
+ "reth-node-api",
+ "reth-node-core",
+ "reth-storage-api",
+ "rocksdb",
+ "serde",
+ "tempfile",
+ "tempo-primitives",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "tempo-chainspec"
 version = "1.16.0"
 dependencies = [
@@ -14226,6 +14249,7 @@ dependencies = [
  "tempo-contracts",
  "tempo-dkg-onchain-artifacts",
  "tempo-hardfork",
+ "tempo-nvnm-hardfork",
  "tempo-primitives",
  "test-case",
 ]
@@ -14774,6 +14798,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tempo-nvnm-hardfork"
+version = "1.19.2"
+dependencies = [
+ "alloy-hardforks",
+ "paste",
+ "serde",
+]
+
+[[package]]
 name = "tempo-payload-builder"
 version = "1.19.2"
 dependencies = [
@@ -14928,6 +14961,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempo-contracts",
+ "tempo-nvnm-hardfork",
  "test-case",
  "tracing-subscriber",
 ]

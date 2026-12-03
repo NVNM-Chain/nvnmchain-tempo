@@ -1,12 +1,18 @@
+# Labels actionlint does not know about. All runners used by this repository
+# are GitHub-hosted; `ubuntu-24.04-arm` is listed here because older actionlint
+# releases do not ship it in their built-in runner list.
+#
+# The Depot labels are still named by workflows this fork keeps (`release.yml`,
+# `zones-contracts.yml` and the zones release and docker pipelines), and
+# actionlint resolves every `matrix.*` value statically, even for jobs that are
+# gated off. Drop a label only once nothing retained refers to it.
 self-hosted-runner:
   labels:
-    - bare-metal-dual-schelk
+    - ubuntu-24.04-arm
+    # release.yml is upstream's and only runs there
     - depot-ubuntu-latest
     - depot-ubuntu-latest-4
     - depot-ubuntu-latest-8
     - depot-ubuntu-latest-16
-    - depot-ubuntu-latest-32
     - depot-ubuntu-latest-arm-16
     - depot-macos-15
-    - Linux
-    - X64

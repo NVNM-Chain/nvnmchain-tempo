@@ -1,9 +1,10 @@
 //! Tempo-specific EVM2 block environment fields.
 
-use alloy_primitives::{U256, uint};
+use alloy_primitives::{Address, U256, uint};
 use core::num::NonZeroU64;
 
 use crate::ed25519::PublicKey;
+use tempo_nvnm_hardfork::NvnmHardfork;
 
 /// Tempo's complete EVM2 block environment.
 pub type TempoBlockEnv = evm2::env::BlockEnvExt<TempoBlockExt>;
@@ -31,6 +32,13 @@ pub struct TempoBlockExt {
     /// `tempo-evm`) is skipped. That check only applies from T15 onwards, so
     /// in practice it is skipped only for blocks executed outside consensus.
     pub proposer_public_key: Option<PublicKey>,
+
+    /// NVNM fork active at this block; the Tempo one stays in the EVM config's `spec`.
+    pub nvnm_hardfork: NvnmHardfork,
+    /// NVNM: the genesis config's `feeDevshare`.
+    pub fee_devshare: Option<Address>,
+    /// NVNM: the genesis config's `feeBuyback`.
+    pub fee_buyback: Option<Address>,
 }
 
 impl Default for TempoBlockExt {
@@ -39,6 +47,9 @@ impl Default for TempoBlockExt {
             timestamp_millis_part: 0,
             epoch_length: NonZeroU64::MIN,
             proposer_public_key: None,
+            nvnm_hardfork: NvnmHardfork::Baseline,
+            fee_devshare: None,
+            fee_buyback: None,
         }
     }
 }
