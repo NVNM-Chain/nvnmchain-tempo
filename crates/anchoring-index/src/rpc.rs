@@ -154,7 +154,6 @@ impl<Provider: StateProviderFactory> AnchoringRpc<Provider> {
     }
 }
 
-#[async_trait::async_trait]
 impl<Provider> AnchoringApiServer for AnchoringRpc<Provider>
 where
     Provider: StateProviderFactory + Clone + Send + Sync + 'static,

@@ -1339,7 +1339,7 @@ mod tests {
             hardfork: Some(TempoHardfork::T14),
             ..Default::default()
         };
-        insert_zone_state_at_genesis(&hardforks, &mut alloc);
+        insert_zone_state_at_genesis(&hardforks, INITIAL_FACTORY_OWNER, &mut alloc);
 
         for (destination, expected) in [
             (ZONE_PORTAL_IMPL_ADDRESS, T14_ZONE_PORTAL_RUNTIME),

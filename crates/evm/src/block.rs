@@ -563,7 +563,7 @@ impl<'a> TempoBlockExecutor<'a> {
     /// Force upgrade anchoring contract to an ERC-1967 proxy, the implementation must have been deployed at
     /// the expected address, the proxy owner is initialized to be validator owner.
     ///
-    /// ```
+    /// ```text
     /// require(anchoring.code_hash == T11_ANCHORING_RUNTIME_HASH)
     /// require(T12_ANCHORING_IMPLEMENTATION.code_hash == T12_ANCHORING_IMPLEMENTATION_HASH)
     /// anchoring.code = T12_ANCHORING_PROXY_RUNTIME
@@ -610,7 +610,7 @@ impl<'a> TempoBlockExecutor<'a> {
 
     /// Reset initial zone factory owner to validator owner.
     ///
-    /// ```
+    /// ```text
     /// require(zone_factory.state.owner == INITIAL_FACTORY_OWNER
     /// zone_factory.state.owner = validator_owner
     /// ```
