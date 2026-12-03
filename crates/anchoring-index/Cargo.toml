@@ -34,7 +34,6 @@ alloy-primitives = { workspace = true, features = ["serde"] }
 rocksdb.workspace = true
 
 # General
-async-trait.workspace = true
 clap.workspace = true
 eyre.workspace = true
 futures.workspace = true
