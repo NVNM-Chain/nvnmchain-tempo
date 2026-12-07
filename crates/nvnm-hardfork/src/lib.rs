@@ -58,5 +58,7 @@ nvnm_hardfork!(
         /// apart from the validators' ledger, pays the two on `claimFeeShares`, and closes the
         /// validators' payouts.
         N1,
+        /// FeeManager pays the validators' ledger out again, the fees N1 held included.
+        N2,
     }
 );

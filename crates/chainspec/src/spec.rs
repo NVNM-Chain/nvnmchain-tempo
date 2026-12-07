@@ -45,6 +45,9 @@ macro_rules! tempo_genesis_info {
                 /// Activation timestamp for the N1 NVNM fork.
                 #[serde(skip_serializing_if = "Option::is_none")]
                 n1_time: Option<u64>,
+                /// Activation timestamp for the N2 NVNM fork.
+                #[serde(skip_serializing_if = "Option::is_none")]
+                n2_time: Option<u64>,
                 /// Wallet NVNM's `claimFeeShares` pays the devshare share to. Claims already
                 /// executed depend on it, so from N1 it is neither added nor edited: the wallet
                 /// changes with FeeManager's `proposeFeeWallet`.
@@ -814,9 +817,12 @@ mod tests {
             )
         };
 
-        let chainspec = genesis(serde_json::json!({ "chainId": 1234, "n1Time": 100 }));
+        let chainspec =
+            genesis(serde_json::json!({ "chainId": 1234, "n1Time": 100, "n2Time": 200 }));
         assert_eq!(chainspec.nvnm_hardfork_at(99), NvnmHardfork::Baseline);
         assert_eq!(chainspec.nvnm_hardfork_at(100), NvnmHardfork::N1);
+        assert_eq!(chainspec.nvnm_hardfork_at(199), NvnmHardfork::N1);
+        assert_eq!(chainspec.nvnm_hardfork_at(200), NvnmHardfork::N2);
         // `Baseline` is no fork, so `tempo_forkSchedule` does not list it.
         assert!(
             reth_chainspec::Hardforks::forks_iter(&chainspec)

@@ -14,6 +14,7 @@ use crate::{
     tip403_registry::AuthRole,
 };
 use alloy::primitives::{Address, B256, U256, uint};
+use tempo_chainspec::hardfork::NvnmHardfork;
 pub use tempo_contracts::precompiles::{
     DEFAULT_FEE_TOKEN, FeeManagerError, FeeManagerEvent, IFeeManager, ITIPFeeAMM,
     TIP_FEE_MANAGER_ADDRESS, TIPFeeAMMError, TIPFeeAMMEvent,
@@ -325,12 +326,12 @@ impl TipFeeManager {
     ///
     /// # Errors
     /// - `InvalidToken` — `token` does not have a valid TIP-20 prefix
-    /// - `FeesLocked` — NVNM's N1 is active
+    /// - `FeesLocked` — NVNM's fork is N1, whose fees N2 pays out
     pub fn distribute_fees(&mut self, validator: Address, token: Address) -> Result<()> {
         // collect_fee_pre_tx creates FeeManager balance slots for free; do not convert them into storage credits.
         StorageCtx.set_tip1060_storage_credit_minting(false);
 
-        if self.storage.nvnm_hardfork().is_n1() {
+        if self.storage.nvnm_hardfork() == NvnmHardfork::N1 {
             return Err(FeeManagerError::fees_locked().into());
         }
 
@@ -1167,6 +1168,56 @@ mod tests {
             }
             assert_eq!(fee_manager.devshare_fees[token].read()?, U256::ZERO);
             assert_eq!(fee_manager.buyback_fees[token].read()?, U256::ZERO);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn test_n2_pays_validators_the_fees_n1_held() -> eyre::Result<()> {
+        let mut storage = HashMapStorageProvider::new(1);
+        storage.set_nvnm_hardfork(NvnmHardfork::N1);
+        let [admin, validator] = [(); 2].map(|_| Address::random());
+        let collect = |fee_manager: &mut TipFeeManager, token: Address| {
+            fee_manager.collect_fee_post_tx(
+                Address::random(),
+                U256::from(6001),
+                U256::ZERO,
+                token,
+                validator,
+            )
+        };
+
+        let token = StorageCtx::enter(&mut storage, || {
+            let token = TIP20Setup::create("Test", "TST", admin)
+                .with_issuer(admin)
+                .with_mint(TIP_FEE_MANAGER_ADDRESS, U256::from(12002))
+                .apply()?
+                .address();
+            let mut fee_manager = TipFeeManager::new();
+            fee_manager.set_validator_token(
+                validator,
+                IFeeManager::setValidatorTokenCall { token },
+                Address::random(),
+            )?;
+            collect(&mut fee_manager, token)?;
+            Ok::<_, eyre::Report>(token)
+        })?;
+
+        storage.set_nvnm_hardfork(NvnmHardfork::N2);
+        StorageCtx::enter(&mut storage, || {
+            let mut fee_manager = TipFeeManager::new();
+            // N2 still splits a fee.
+            assert_eq!(collect(&mut fee_manager, token)?, U256::from(3001));
+            assert_eq!(fee_manager.devshare_fees[token].read()?, U256::from(3000));
+
+            fee_manager.distribute_fees(validator, token)?;
+            let paid = TIP20Token::from_address(token)?
+                .balance_of(ITIP20::balanceOfCall { account: validator })?;
+            assert_eq!(paid, U256::from(6002));
+            assert_eq!(
+                fee_manager.collected_fees[validator][token].read()?,
+                U256::ZERO
+            );
             Ok(())
         })
     }
