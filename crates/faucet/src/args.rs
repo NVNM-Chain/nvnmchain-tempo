@@ -1,6 +1,6 @@
 use alloy::{
     network::EthereumWallet,
-    primitives::{Address, B256, U256},
+    primitives::{Address, U256},
     providers::{DynProvider, Provider, ProviderBuilder},
     signers::local::PrivateKeySigner,
     transports::http::reqwest::Url,
@@ -13,7 +13,7 @@ use tempo_precompiles::DEFAULT_FEE_TOKEN;
 const DEFAULT_NODE_ADDRESS: &str = "http://localhost:8545";
 
 /// Faucet-specific CLI arguments
-#[derive(Debug, Clone, Args, PartialEq, Eq)]
+#[derive(Debug, Clone, Args, PartialEq)]
 #[command(next_help_heading = "Faucet")]
 pub struct FaucetArgs {
     /// Whether the faucet is enabled
@@ -30,7 +30,7 @@ pub struct FaucetArgs {
         requires = "faucet.enabled",
         required_if_eq("faucet.enabled", "true")
     )]
-    pub private_key: Option<B256>,
+    pub private_key: Option<PrivateKeySigner>,
 
     /// Amount for each faucet funding transaction
     #[arg(
@@ -72,21 +72,22 @@ impl Default for FaucetArgs {
 
 impl FaucetArgs {
     pub fn wallet(&self) -> EthereumWallet {
-        let signer: PrivateKeySigner = PrivateKeySigner::from_bytes(
-            &self.private_key.expect("No faucet private key provided"),
-        )
-        .expect("Failed to decode private key");
+        let signer = self
+            .private_key
+            .clone()
+            .expect("clap requires --faucet.private-key with --faucet.enabled");
         EthereumWallet::new(signer)
     }
 
     pub fn addresses(&self) -> Vec<Address> {
         self.token_addresses
             .clone()
-            .expect("No TIP20 token addresses provided")
+            .expect("clap requires --faucet.address with --faucet.enabled")
     }
 
     pub fn amount(&self) -> U256 {
-        self.amount.expect("No TIP20 token amount provided")
+        self.amount
+            .expect("clap requires --faucet.amount with --faucet.enabled")
     }
 
     pub fn provider(&self) -> DynProvider<TempoNetwork> {
@@ -152,6 +153,22 @@ mod tests {
         let parsed = CommandParser::try_parse_from(enabled_faucet_args("http://127.0.0.1:9545"))
             .expect("valid node address should parse");
         assert_eq!(parsed.args.node_address.as_str(), "http://127.0.0.1:9545/");
+    }
+
+    #[test]
+    fn rejects_private_key_that_is_not_a_secp256k1_key() {
+        // Both are 32 bytes, but a secp256k1 key must be nonzero and below the curve order.
+        for key in [
+            "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        ] {
+            let mut args = enabled_faucet_args(DEFAULT_NODE_ADDRESS);
+            args[3] = key; // the value of `--faucet.private-key`
+            let Err(err) = CommandParser::try_parse_from(args) else {
+                panic!("expected {key:?} to be rejected as a private key");
+            };
+            assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+        }
     }
 
     #[test]
