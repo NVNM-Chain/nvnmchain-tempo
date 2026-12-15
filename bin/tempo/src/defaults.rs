@@ -9,12 +9,16 @@ use reth_ethereum::node::core::args::{
     GasPriceOracleArgs,
 };
 use reth_prune_types::{PruneMode, PruneModes};
-use std::{borrow::Cow, str::FromStr, time::Duration};
+use std::{ffi::OsString, str::FromStr, time::Duration};
 use tempo_chainspec::spec::TEMPO_T7_BASE_FEE_FLOOR;
 use url::Url;
 
-pub(crate) const DEFAULT_DOWNLOAD_URL: &str = "https://snapshots.tempoxyz.dev/4217";
-const SNAPSHOT_API_URL: &str = "https://snapshots.tempoxyz.dev/api/snapshots";
+/// NVNM's snapshot host: `tempo download` discovers snapshots at its `/api/snapshots`.
+const SNAPSHOT_URL: &str = "https://download.nvnm.testnet.nvnmchain.io";
+/// As [`SNAPSHOT_URL`], on mainnet.
+const MAINNET_SNAPSHOT_URL: &str = "https://download.nvnm.mainnet.nvnmchain.io";
+/// NVNM peers list, `{"<chain id>": ["enode://…"]}`; "none" disables it.
+pub(crate) const BOOTNODES_ENDPOINT: &str = "none";
 const MINIMAL_PEER_SYNC_RETENTION_BLOCKS: u64 =
     tempo_consensus::MINIMAL_PEER_SYNC_FINALIZED_BLOCKS + 64;
 
@@ -147,21 +151,23 @@ pub(crate) struct TelemetryConfig {
     pub(crate) metrics_auth_header: Option<String>,
 }
 
-fn init_download_urls() {
-    let download_defaults = DownloadDefaults {
-        available_snapshots: vec![
-            Cow::Owned(format!("{DEFAULT_DOWNLOAD_URL} (mainnet)")),
-            Cow::Borrowed("https://snapshots.tempoxyz.dev/42431 (moderato)"),
-            Cow::Borrowed("https://snapshots.tempoxyz.dev/42429 (andantino)"),
-        ],
-        default_base_url: Cow::Borrowed(DEFAULT_DOWNLOAD_URL),
-        default_chain_aware_base_url: None,
-        snapshot_api_url: Cow::Borrowed(SNAPSHOT_API_URL),
-        long_help: None,
-        full_preset_includes_rocksdb_indices: false,
-    };
+/// Returns mainnet's host when `args` name `--chain nvnm-mainnet`: reth takes one host for every
+/// chain, before it parses them.
+fn snapshot_url(args: &[OsString]) -> &'static str {
+    let mainnet = args.iter().any(|arg| arg == "--chain=nvnm-mainnet")
+        || args
+            .windows(2)
+            .any(|pair| pair == ["--chain", "nvnm-mainnet"]);
+    if mainnet {
+        MAINNET_SNAPSHOT_URL
+    } else {
+        SNAPSHOT_URL
+    }
+}
 
-    download_defaults
+fn init_download_urls() {
+    DownloadDefaults::default()
+        .with_snapshot_source_url(snapshot_url(&std::env::args_os().collect::<Vec<_>>()))
         .try_init()
         .expect("failed to initialize download URLs");
 }
@@ -303,4 +309,21 @@ pub(crate) fn init_defaults() {
     init_network_defaults();
     init_discovery_defaults();
     init_rpc_defaults();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_host_follows_the_chain_named() {
+        for (line, host) in [
+            ("tempo download --chain nvnm-testnet", SNAPSHOT_URL),
+            ("tempo download --chain nvnm-mainnet", MAINNET_SNAPSHOT_URL),
+            ("tempo download --chain=nvnm-mainnet", MAINNET_SNAPSHOT_URL),
+        ] {
+            let args: Vec<_> = line.split(' ').map(OsString::from).collect();
+            assert_eq!(snapshot_url(&args), host, "{line}");
+        }
+    }
 }
