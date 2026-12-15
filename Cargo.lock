@@ -14474,7 +14474,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-anchoring-index"
-version = "1.19.2"
+version = "1.19.3"
 dependencies = [
  "alloy-consensus",
  "alloy-primitives",
@@ -15048,7 +15048,7 @@ dependencies = [
 
 [[package]]
 name = "tempo-nvnm-hardfork"
-version = "1.19.2"
+version = "1.19.3"
 dependencies = [
  "alloy-hardforks",
  "paste",
