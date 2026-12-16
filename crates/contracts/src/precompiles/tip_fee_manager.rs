@@ -34,11 +34,11 @@ crate::sol! {
         function collectedFees(address validator, address token) external view returns (uint256);
         /// NVNM, from N1: pays the devshare and buyback shares held in `token` to their wallets.
         function claimFeeShares(address token) external;
-        /// NVNM, from N1 and T13: the two shares' wallets, then the wallets proposed for them.
+        /// NVNM, from N2: the two shares' wallets, then the wallets proposed for them.
         function feeWallets() external view returns (address devshare, address buyback, address proposedDevshare, address proposedBuyback);
-        /// NVNM, from N1 and T13: the caller, a fee wallet, proposes `wallet` as its successor.
+        /// NVNM, from N2: the caller, a fee wallet, proposes `wallet` as its successor.
         function proposeFeeWallet(address wallet) external;
-        /// NVNM, from N1 and T13: the caller, a proposed successor, becomes the fee wallet.
+        /// NVNM, from N2: the caller, a proposed successor, becomes the fee wallet.
         function acceptFeeWallet() external;
         // NOTE: collectFeePreTx is a protocol-internal function called directly by the
         // execution handler, not exposed via the dispatch interface.

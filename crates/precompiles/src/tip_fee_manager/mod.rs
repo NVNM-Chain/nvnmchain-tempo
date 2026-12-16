@@ -386,12 +386,12 @@ impl TipFeeManager {
     }
 
     /// Returns the wallets the devshare and buyback shares are paid to: the genesis config's,
-    /// or from T13 the successor that last called `acceptFeeWallet`.
+    /// or from N2 the successor that last called `acceptFeeWallet`.
     fn fee_wallets(&self) -> Result<[Option<Address>; 2]> {
         let mut wallets = self
             .storage
             .with_block_env(|block| [block.ext.fee_devshare, block.ext.fee_buyback]);
-        if self.storage.spec().is_t13() {
+        if self.storage.nvnm_hardfork().is_n2() {
             let accepted = [self.devshare_wallet.read()?, self.buyback_wallet.read()?];
             for (wallet, accepted) in wallets.iter_mut().zip(accepted) {
                 if !accepted.is_zero() {
@@ -1223,9 +1223,9 @@ mod tests {
     }
 
     #[test]
-    fn test_t13_fee_wallet_propose_and_accept() -> eyre::Result<()> {
-        let mut storage = HashMapStorageProvider::new_with_spec(1, TempoHardfork::T13);
-        storage.set_nvnm_hardfork(NvnmHardfork::N1);
+    fn test_n2_fee_wallet_propose_and_accept() -> eyre::Result<()> {
+        let mut storage = HashMapStorageProvider::new(1);
+        storage.set_nvnm_hardfork(NvnmHardfork::N2);
         let [admin, validator, devshare, buyback, next, stranger] =
             [(); 6].map(|_| Address::random());
         storage.set_fee_wallets(devshare, buyback);
@@ -1292,8 +1292,8 @@ mod tests {
             eyre::Ok(())
         })?;
 
-        // Before T13 the state is not read, so earlier blocks execute as they did.
-        storage.set_spec(TempoHardfork::T12);
+        // Before N2 the state is not read, so earlier blocks execute as they did.
+        storage.set_nvnm_hardfork(NvnmHardfork::N1);
         StorageCtx::enter(&mut storage, || {
             let wallets = TipFeeManager::new().fee_wallets()?;
             assert_eq!(wallets, [Some(devshare), Some(buyback)]);
