@@ -20,11 +20,18 @@ use super::{
 };
 use crate::state::Storage;
 
+/// The most blocks [`catch_up`] reads in one call.
+const BATCH: u64 = 1_000;
+
 /// Bring the index to the node's chain: take back what the node replaced, then read the receipts
 /// of the blocks past its tip that may hold a leaf. The node is asked for them rather than a
 /// notification, so one path serves the first backfill, a restart, a new block, a gap and a
-/// reorg.
-fn catch_up<Provider>(provider: &Provider, store: &mut Store, contract: Address) -> eyre::Result<()>
+/// reorg. Whether there are blocks left to read at once, past the [`BATCH`] it reads.
+fn catch_up<Provider>(
+    provider: &Provider,
+    store: &mut Store,
+    contract: Address,
+) -> eyre::Result<bool>
 where
     Provider: BlockNumReader
         + HeaderProvider
@@ -63,13 +70,13 @@ where
             // no leaf. A node that is syncing, or has unwound below that block, is asked again
             // on the next call.
             let state = match provider.latest() {
-                Err(ProviderError::StateUnavailableDuringSync) => return Ok(()),
+                Err(ProviderError::StateUnavailableDuringSync) => return Ok(false),
                 state => state?,
             };
             let (_, since) = tree(&Storage::new(&*state, contract))?;
             let number = since.checked_sub(1).unwrap_or(best);
             let Some(hash) = provider.block_hash(number)? else {
-                return Ok(());
+                return Ok(false);
             };
             let before = BlockNumHash::new(number, hash);
             store.append(before, vec![])?;
@@ -109,24 +116,25 @@ where
             store.append(tip, vec![])?;
         }
     }
-    for number in tip.number + 1..=best {
+    let last = best.min(tip.number + BATCH);
+    for number in tip.number + 1..=last {
         let Some(header) = provider.sealed_header(number)? else {
             // The node unwound below this block since the head was read: the next call follows.
             if provider.block_hash(number)?.is_none() {
-                break;
+                return Ok(false);
             }
             eyre::bail!("block {number} has no header");
         };
         // The node replaced the tip since it was read: the next call cuts the index back.
         if header.parent_hash() != tip.hash {
-            break;
+            return Ok(false);
         }
         // Read by its hash, the receipts and the state are this block's whatever the node does
         // meanwhile. If it replaces the block, the next call reads the one in its place.
         let block = header.num_hash();
         let Some(receipts) = provider.receipts_by_block(block.hash.into())? else {
             if provider.block_hash(number)? != Some(block.hash) {
-                break;
+                return Ok(false);
             }
             eyre::bail!("block {number} has no receipts: the record index cannot skip pruned ones");
         };
@@ -141,7 +149,7 @@ where
         // wherever the contract emits, as no build adds a leaf without an event.
         if emitted {
             let Some(state) = state_of(block.hash)? else {
-                break;
+                return Ok(false);
             };
             let (count, _) = tree(&Storage::new(&*state, contract))?;
             let held = reader.leaf_count()?;
@@ -153,7 +161,45 @@ where
         tip = block;
         store.append(tip, leaves)?;
     }
-    Ok(())
+    Ok(last < best)
+}
+
+/// Read up to the head, a batch at a time and off the async threads, so that the node can shut
+/// the index down between two. A block the index cannot have, such as one whose receipts are
+/// pruned, stops it for good, as every later one would fail the same way.
+async fn read_on<Provider>(
+    provider: &Provider,
+    mut store: Store,
+    contract: Address,
+) -> eyre::Result<Store>
+where
+    Provider: BlockNumReader
+        + HeaderProvider
+        + ReceiptProvider<Receipt: TxReceipt<Log = Log>>
+        + StateProviderFactory
+        + Clone
+        + Send
+        + 'static,
+{
+    let stopped = store.reader().stopped;
+    while stopped.get().is_none() {
+        let provider = provider.clone();
+        let batch = move || {
+            let more = catch_up(&provider, &mut store, contract);
+            (store, more)
+        };
+        let (back, more) = tokio::task::spawn_blocking(batch).await?;
+        store = back;
+        match more {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(error) => {
+                error!(target: "tempo::anchoring_index", %error, "anchoring record index stopped");
+                stopped.get_or_init(|| error.to_string());
+            }
+        }
+    }
+    Ok(store)
 }
 
 /// What `at` gives for the highest number past `low`, up to `high`, that it gives anything for.
@@ -180,39 +226,30 @@ fn last_some<T>(
     Ok(found)
 }
 
-/// Run the index until the node shuts down. A block it cannot have, such as one whose receipts
-/// are pruned, stops it for good, as every later one would fail the same way: the node goes on,
-/// and the RPC says why.
+/// Run the index until the node shuts down. Once it has stopped the node goes on, and the RPC
+/// says why.
 pub async fn run<Node>(
     mut ctx: ExExContext<Node>,
-    mut store: Store,
+    store: Store,
     contract: Address,
 ) -> eyre::Result<()>
 where
     Node: FullNodeComponents<Types: NodeTypes<Primitives = TempoPrimitives>>,
 {
     let reader = store.reader();
-    let stop = |error: eyre::Report| {
-        error!(target: "tempo::anchoring_index", %error, "anchoring record index stopped");
-        reader.stopped.get_or_init(|| error.to_string());
-    };
-    match catch_up(ctx.provider(), &mut store, contract) {
-        Ok(()) => info!(
+    let mut store = read_on(ctx.provider(), store, contract).await?;
+    if reader.stopped.get().is_none() {
+        info!(
             target: "tempo::anchoring_index",
             tip = ?reader.tip()?,
             leaves = reader.leaf_count()?,
             "anchoring record index caught up with the chain",
-        ),
-        Err(error) => stop(error),
+        );
     }
 
     while let Some(notification) = ctx.notifications.next().await {
         let notification = notification?;
-        if reader.stopped.get().is_none()
-            && let Err(error) = catch_up(ctx.provider(), &mut store, contract)
-        {
-            stop(error);
-        }
+        store = read_on(ctx.provider(), store, contract).await?;
 
         // Not past the tip: a batch being synced is ahead of the head the index follows, and
         // reth prunes receipts up to the height finished. All of it once the index stopped,
@@ -463,6 +500,47 @@ mod tests {
         assert_eq!(reader.leaf(0)?.block_number, 1);
         assert_eq!(reader.leaf(1)?.block_number, 2);
         assert_eq!(reader.leaf(1)?.timestamp, 1_798_003_898);
+        Ok(())
+    }
+
+    /// A block with a record and more than a batch of blocks after it. Its contract's peaks
+    /// are not the index's, so every block is read.
+    fn long() -> MockEthProvider<TempoPrimitives> {
+        let rest = vec![Some(vec![]); BATCH as usize + 1];
+        chain(1, 1, [None, Some(vec![record(1)])].into_iter().chain(rest))
+    }
+
+    #[test]
+    fn one_call_reads_no_more_than_a_batch() -> eyre::Result<()> {
+        let provider = long();
+        let (_dir, mut store) = store()?;
+        assert!(catch_up(&provider, &mut store, Address::ZERO)?);
+        assert_eq!(held(&store)?, (block(&provider, BATCH), 1));
+        assert!(!catch_up(&provider, &mut store, Address::ZERO)?);
+        assert_eq!(held(&store)?, (block(&provider, BATCH + 2), 1));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_index_is_read_on_to_the_head() -> eyre::Result<()> {
+        let provider = long();
+        let (_dir, store) = store()?;
+        let store = read_on(&provider, store, Address::ZERO).await?;
+        assert_eq!(held(&store)?, (block(&provider, BATCH + 2), 1));
+        assert_eq!(store.reader().stopped.get(), None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_block_the_index_cannot_read_stops_it() -> eyre::Result<()> {
+        let provider = chain(1, 1, [None, None]);
+        let (_dir, store) = store()?;
+        let store = read_on(&provider, store, Address::ZERO).await?;
+        assert_eq!(
+            store.reader().stopped.get().map(String::as_str),
+            Some("block 1 has no receipts: the record index cannot skip pruned ones")
+        );
+        assert_eq!(held(&store)?, (block(&provider, 0), 0));
         Ok(())
     }
 
