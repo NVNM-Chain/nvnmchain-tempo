@@ -11,19 +11,19 @@ use reth_storage_api::{
     errors::provider::ProviderError,
 };
 use tempo_primitives::TempoPrimitives;
-use tracing::{error, info};
+use tracing::{debug, error, info};
 
 use super::{
     Store,
     leaf::leaves,
-    mmr::heights,
     query::{peaks, tree},
 };
 use crate::state::Storage;
 
 /// Bring the index to the node's chain: take back what the node replaced, then read the receipts
-/// of the blocks past its tip. The node is asked for them rather than a notification, so one path
-/// serves the first backfill, a restart, a new block, a gap and a reorg.
+/// of the blocks past its tip that may hold a leaf. The node is asked for them rather than a
+/// notification, so one path serves the first backfill, a restart, a new block, a gap and a
+/// reorg.
 fn catch_up<Provider>(provider: &Provider, store: &mut Store, contract: Address) -> eyre::Result<()>
 where
     Provider: BlockNumReader
@@ -55,23 +55,6 @@ where
             }
         }
         store.truncate(kept)?;
-        // If the contract's tree at the old tip, or the head below it, is the leaves kept, no
-        // block up to there holds another, and none is read again. As many leaves would not do:
-        // the node may have replaced a kept block since.
-        let number = tip.number.min(best);
-        if let Some(hash) = provider.block_hash(number)?
-            && let Some(state) = state_of(hash)?
-        {
-            let words = Storage::new(&*state, contract);
-            let (count, _) = tree(&words)?;
-            let peak = |height| reader.node(height, (count >> height) - 1);
-            if count == reader.leaf_count()?
-                && peaks(&words, count)?
-                    == heights(count).map(peak).collect::<eyre::Result<Vec<_>>>()?
-            {
-                store.append(BlockNumHash::new(number, hash), vec![])?;
-            }
-        }
     }
     let mut tip = match reader.tip()? {
         Some(tip) => tip,
@@ -93,6 +76,34 @@ where
             before
         }
     };
+    // A block whose tree is the leaves the index holds has none it lacks, and nor has any before
+    // it: those are not read. The tree only grows, so the last of them is found by halving.
+    // Its leaves, not their count, as the node may have replaced a block the index kept.
+    if tip.number + 1 < best {
+        let count = reader.leaf_count()?;
+        let held = reader.peaks(count)?;
+        let same = |number| {
+            let Some(hash) = provider.block_hash(number)? else {
+                return Ok(None);
+            };
+            let Some(state) = state_of(hash)? else {
+                return Ok(None);
+            };
+            let words = Storage::new(&*state, contract);
+            let same = tree(&words)?.0 == count && peaks(&words, count)? == held;
+            Ok(same.then_some(BlockNumHash::new(number, hash)))
+        };
+        if let Some(last) = last_some(tip.number, best, same)? {
+            debug!(
+                target: "tempo::anchoring_index",
+                from = tip.number,
+                to = last.number,
+                "no leaf in these blocks: not read",
+            );
+            tip = last;
+            store.append(tip, vec![])?;
+        }
+    }
     for number in tip.number + 1..=best {
         let Some(header) = provider.sealed_header(number)? else {
             // The node unwound below this block since the head was read: the next call follows.
@@ -138,6 +149,30 @@ where
         store.append(tip, leaves)?;
     }
     Ok(())
+}
+
+/// What `at` gives for the highest number past `low`, up to `high`, that it gives anything for.
+/// It gives nothing past the first number it gives nothing for.
+fn last_some<T>(
+    mut low: u64,
+    mut high: u64,
+    mut at: impl FnMut(u64) -> eyre::Result<Option<T>>,
+) -> eyre::Result<Option<T>> {
+    // The top first: where nothing changed, it is the only one asked.
+    let mut found = at(high)?;
+    if found.is_none() {
+        while high - low > 1 {
+            let middle = low + (high - low) / 2;
+            match at(middle)? {
+                None => high = middle,
+                some => {
+                    found = some;
+                    low = middle;
+                }
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// Run the index until the node shuts down. A block it cannot have, such as one whose receipts
@@ -201,6 +236,7 @@ mod tests {
     use crate::record::{
         Content,
         leaf::{RecordData, StatusChange, UpdateRecordStatus},
+        mmr::heights,
         store::tests::store,
     };
 
@@ -246,10 +282,9 @@ mod tests {
     fn agree(provider: &MockEthProvider<TempoPrimitives>, store: &Store) {
         let reader = store.reader();
         let count = reader.leaf_count().unwrap();
-        let peaks = heights(count).map(|height| {
-            let peak = reader.node(height, (count >> height) - 1).unwrap();
-            (B256::from(U256::from(13 + height)), peak.into())
-        });
+        let peaks = heights(count)
+            .zip(reader.peaks(count).unwrap())
+            .map(|(height, peak)| (B256::from(U256::from(13 + height)), peak.into()));
         let contract = provider.accounts.lock()[&Address::ZERO].clone();
         provider.add_account(Address::ZERO, contract.extend_storage(peaks));
     }
@@ -426,6 +461,38 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn the_last_of_a_run_is_found_by_halving() -> eyre::Result<()> {
+        for high in 5..40 {
+            // The first number that gives nothing; one past `high` if all give.
+            for first in 4..=high + 1 {
+                let mut asked = 0;
+                let found = last_some(3, high, |number| {
+                    asked += 1;
+                    Ok((number < first).then_some(number))
+                })?;
+                assert_eq!(found, (first > 4).then_some(first - 1), "{first} of {high}");
+                assert!(asked <= 7, "{asked} asked for {first} of {high}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Blocks without leaves that the index never read: they are not, which these cannot be.
+    #[test]
+    fn an_index_passes_the_blocks_that_hold_no_leaf() -> eyre::Result<()> {
+        let provider = chain(1, 1, [None, Some(vec![record(1)])]);
+        let (_dir, mut store) = store()?;
+        catch_up(&provider, &mut store, Address::ZERO)?;
+        for number in 2..5 {
+            add(&provider, number, None);
+        }
+        agree(&provider, &store);
+        catch_up(&provider, &mut store, Address::ZERO)?;
+        assert_eq!(held(&store)?, (block(&provider, 4), 1));
+        Ok(())
+    }
+
     /// Blocks without leaves, replaced and then unwound: none is read again, which these cannot
     /// be.
     #[test]
@@ -441,8 +508,8 @@ mod tests {
         catch_up(&now, &mut store, Address::ZERO)?;
         assert_eq!(held(&store)?, (block(&now, 3), 1));
 
-        let unwound = chain(1, 1, [None, first, None]);
-        agree(&unwound, &store);
+        // Back to its block 1, the one block left is read.
+        let unwound = chain(1, 1, [None, first, Some(vec![])]);
         catch_up(&unwound, &mut store, Address::ZERO)?;
         assert_eq!(held(&store)?, (block(&unwound, 2), 1));
         Ok(())
@@ -458,7 +525,7 @@ mod tests {
         catch_up(&was, &mut store, Address::ZERO)?;
 
         // One leaf here too, under another peak than the index's.
-        let now = chain(1, 1, [None, first, None]);
+        let now = chain(1, 1, [None, first, None, None]);
         let error = catch_up(&now, &mut store, Address::ZERO).unwrap_err();
         assert!(
             error.to_string().starts_with("block 2 has no receipts"),

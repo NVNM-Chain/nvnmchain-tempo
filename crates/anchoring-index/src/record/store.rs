@@ -138,9 +138,7 @@ impl Store {
 
         let leaf_count = reader.leaf_count()?;
         // The live peaks and their heights, the lowest last.
-        let mut peaks = heights(leaf_count)
-            .map(|height| Ok((height, reader.node(height, (leaf_count >> height) - 1)?)))
-            .collect::<eyre::Result<Vec<_>>>()?;
+        let mut peaks: Vec<_> = heights(leaf_count).zip(reader.peaks(leaf_count)?).collect();
         for (index, leaf) in (leaf_count..).zip(leaves) {
             let (registry_id, record_id) = (leaf.registry_id, leaf.record_id);
             match &leaf.content {
@@ -284,6 +282,13 @@ impl Reader {
             .get_cf(cf(&self.db, CF_NODE), key([height.into(), place]))?;
         let row = row.ok_or_else(|| eyre::eyre!("no node {place} at height {height}"))?;
         Ok(B256::try_from(row.as_slice())?)
+    }
+
+    /// The peaks over the first `leaf_count` leaves, ones there are, the highest first.
+    pub(super) fn peaks(&self, leaf_count: u64) -> eyre::Result<Vec<B256>> {
+        heights(leaf_count)
+            .map(|height| self.node(height, (leaf_count >> height) - 1))
+            .collect()
     }
 
     /// The leaf that anchors a record.

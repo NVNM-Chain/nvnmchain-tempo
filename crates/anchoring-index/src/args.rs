@@ -28,7 +28,9 @@ pub struct AnchoringIndexArgs {
 
     /// Index the records the anchoring contract emits, and serve `anchoring_getRecords`,
     /// `anchoring_getRegistries` and `anchoring_getProof`. Off by default. Turn it on before the
-    /// contract stops storing records: later, it needs the state and receipts since then.
+    /// contract stops storing records: later, it needs the state and receipts since then. On a
+    /// node that prunes them, the index stops once a record is in a block the node no longer
+    /// keeps.
     #[arg(
         id = "anchoring.record-index",
         long = "anchoring.record-index",
