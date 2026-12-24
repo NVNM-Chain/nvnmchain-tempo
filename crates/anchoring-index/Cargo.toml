@@ -1,6 +1,6 @@
 [package]
 name = "tempo-anchoring-index"
-description = "Registry name index for the anchoring contract, maintained by a reth ExEx"
+description = "Indexes of the anchoring contract, maintained by reth ExExes"
 
 version.workspace = true
 edition.workspace = true
@@ -18,6 +18,8 @@ workspace = true
 
 [dependencies]
 # Tempo
+tempo-evm.workspace = true
+tempo-precompiles.workspace = true
 tempo-primitives = { workspace = true, features = ["default"] }
 
 # Reth
@@ -29,6 +31,9 @@ reth-storage-api.workspace = true
 # Alloy
 alloy-consensus.workspace = true
 alloy-primitives = { workspace = true, features = ["serde"] }
+alloy-rlp = { workspace = true, features = ["derive"] }
+alloy-sol-types.workspace = true
+evm2.workspace = true
 
 # The index. Already in the node: reth-provider links it.
 rocksdb.workspace = true
@@ -37,6 +42,7 @@ rocksdb.workspace = true
 clap.workspace = true
 eyre.workspace = true
 futures.workspace = true
+jiff.workspace = true
 # Must match reth's jsonrpsee exactly: the RPC module is merged into reth's server, so a
 # different version would be a different (incompatible) set of traits.
 jsonrpsee.workspace = true
@@ -45,4 +51,5 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+reth-provider = { workspace = true, features = ["test-utils"] }
 tempfile.workspace = true

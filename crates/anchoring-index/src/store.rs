@@ -134,26 +134,8 @@ impl Store {
     }
 
     fn open_at(path: &Path) -> eyre::Result<Self> {
-        // RocksDB's defaults are sized for a node's own storage; this writes a few keys a
-        // block, and a burst at the backfill.
-        let cache = Cache::new_lru_cache(8 * 1024 * 1024);
-        let mut table = BlockBasedOptions::default();
-        table.set_block_cache(&cache);
-        let tuned = || {
-            let mut opts = Options::default();
-            opts.set_compression_type(DBCompressionType::Lz4);
-            opts.set_write_buffer_size(4 * 1024 * 1024);
-            opts.set_max_write_buffer_number(2);
-            opts.set_block_based_table_factory(&table);
-            opts
-        };
-
-        let mut opts = tuned();
-        opts.create_if_missing(true);
-        opts.create_missing_column_families(true);
-        let cfs = CFS.map(|name| ColumnFamilyDescriptor::new(name, tuned()));
         Ok(Self {
-            db: Arc::new(DB::open_cf_descriptors(&opts, path, cfs)?),
+            db: Arc::new(open_db(path, &CFS)?),
         })
     }
 
@@ -349,7 +331,31 @@ impl Reader {
     }
 }
 
-fn cf<'a>(db: &'a DB, name: &str) -> &'a ColumnFamily {
+/// Open an index's database. RocksDB's defaults are sized for a node's own storage; this writes
+/// a few keys a block, and a burst at the backfill.
+pub(crate) fn open_db(path: &Path, cfs: &[&str]) -> eyre::Result<DB> {
+    let cache = Cache::new_lru_cache(8 * 1024 * 1024);
+    let mut table = BlockBasedOptions::default();
+    table.set_block_cache(&cache);
+    let tuned = || {
+        let mut opts = Options::default();
+        opts.set_compression_type(DBCompressionType::Lz4);
+        opts.set_write_buffer_size(4 * 1024 * 1024);
+        opts.set_max_write_buffer_number(2);
+        opts.set_block_based_table_factory(&table);
+        opts
+    };
+
+    let mut opts = tuned();
+    opts.create_if_missing(true);
+    opts.create_missing_column_families(true);
+    let cfs = cfs
+        .iter()
+        .map(|name| ColumnFamilyDescriptor::new(*name, tuned()));
+    Ok(DB::open_cf_descriptors(&opts, path, cfs)?)
+}
+
+pub(crate) fn cf<'a>(db: &'a DB, name: &str) -> &'a ColumnFamily {
     db.cf_handle(name).expect("cf created at open")
 }
 
