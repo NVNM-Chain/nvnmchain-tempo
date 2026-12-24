@@ -371,7 +371,7 @@ pub(super) mod tests {
     use crate::{
         record::{
             Store,
-            store::tests::{record, status, store},
+            store::tests::{hashed, record, status, store},
         },
         state::fixture::Slots,
     };
@@ -437,7 +437,7 @@ pub(super) mod tests {
             *self.slots.0.entry(slot).or_default() += added;
 
             self.block += 1;
-            self.store.append(self.block, vec![leaf]).unwrap();
+            self.store.append(hashed(self.block), vec![leaf]).unwrap();
             // The node its append ended at is the only peak it writes.
             let count = tree(&self.slots).unwrap().0 + 1;
             self.put(LEAF_COUNT, count);

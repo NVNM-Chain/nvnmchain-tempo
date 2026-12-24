@@ -1,8 +1,9 @@
 //! The contract's tree and what its leaves say, in RocksDB.
 //!
 //! `leaf` holds the leaves in the contract's order and `node` every node over them, so both only
-//! grow; the rest find a leaf by what it anchors. Nothing here is hidden from a read: one that
-//! wants an earlier state leaves out the leaves past that state's count.
+//! grow; `block` tells a block the chain replaced, and the rest find a leaf by what it anchors.
+//! Nothing here is hidden from a read: one that wants an earlier state leaves out the leaves past
+//! that state's count.
 
 use std::{
     collections::HashMap,
@@ -12,7 +13,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use alloy_eips::BlockNumHash;
 use alloy_primitives::{Address, B256, keccak256};
+use parking_lot::RwLock;
 use rocksdb::{DB, Direction, IteratorMode, Options, WriteBatch};
 
 use super::{
@@ -22,7 +25,7 @@ use super::{
 use crate::store::{cf, open_db};
 
 /// Bump when a key or value changes shape; an index stamped otherwise is rebuilt.
-const LAYOUT: &str = "anchoring-record-index/2";
+const LAYOUT: &str = "anchoring-record-index/3";
 
 const CF_META: &str = "meta";
 /// Leaf index: the [`Leaf`].
@@ -37,11 +40,14 @@ const CF_SUM: &str = "sum";
 const CF_CHANGE: &str = "change";
 /// Registry, record, version, leaf index of a status change: nothing.
 const CF_STATUS: &str = "status";
-const CFS: [&str; 7] = [
-    CF_META, CF_LEAF, CF_NODE, CF_RECORD, CF_SUM, CF_CHANGE, CF_STATUS,
+/// Block that holds leaves: its hash.
+const CF_BLOCK: &str = "block";
+const CFS: [&str; 8] = [
+    CF_META, CF_LEAF, CF_NODE, CF_RECORD, CF_SUM, CF_CHANGE, CF_STATUS, CF_BLOCK,
 ];
 
 const KEY_LAYOUT: &[u8] = b"layout";
+/// The tip's hash, then its number.
 const KEY_TIP: &[u8] = b"tip";
 
 /// The longest [`Reader::reach`] waits, where the index is milliseconds behind the head.
@@ -59,12 +65,16 @@ pub(super) const MOST_WITH: usize = 10_000;
 #[derive(Debug)]
 pub struct Store {
     db: Arc<DB>,
+    kept: Arc<RwLock<()>>,
 }
 
 /// The read half, shared by every request.
 #[derive(Clone, Debug)]
 pub struct Reader {
     db: Arc<DB>,
+    /// Held for reading, it keeps the leaves there are: [`Store::truncate`] waits for it, and
+    /// what [`Store::append`] adds moves none of them.
+    pub(super) kept: Arc<RwLock<()>>,
 }
 
 fn key<const N: usize>(parts: [u64; N]) -> Vec<u8> {
@@ -74,6 +84,10 @@ fn key<const N: usize>(parts: [u64; N]) -> Vec<u8> {
 fn sum_key(checksum: &str, rest: &[u64]) -> Vec<u8> {
     let rest = rest.iter().flat_map(|part| part.to_be_bytes());
     keccak256(checksum).into_iter().chain(rest).collect()
+}
+
+fn tip_row(block: BlockNumHash) -> Vec<u8> {
+    [&block.hash[..], &block.number.to_be_bytes()[..]].concat()
 }
 
 /// The last 8 bytes of a key or value, which every one ends in.
@@ -96,21 +110,28 @@ impl Store {
             db = open_db(path, &CFS)?;
         }
         db.put_cf(cf(&db, CF_META), KEY_LAYOUT, layout)?;
-        Ok(Self { db: Arc::new(db) })
+        Ok(Self {
+            db: Arc::new(db),
+            kept: Arc::default(),
+        })
     }
 
     pub(super) fn reader(&self) -> Reader {
         Reader {
             db: self.db.clone(),
+            kept: self.kept.clone(),
         }
     }
 
     /// Add `leaves`, all there are in `block`, numbering the status changes among them, and move
     /// the tip to it, in one write.
-    pub(super) fn append(&mut self, block: u64, leaves: Vec<Leaf>) -> eyre::Result<()> {
+    pub(super) fn append(&mut self, block: BlockNumHash, leaves: Vec<Leaf>) -> eyre::Result<()> {
         let reader = self.reader();
         let mut batch = WriteBatch::default();
-        batch.put_cf(cf(&self.db, CF_META), KEY_TIP, key([block]));
+        batch.put_cf(cf(&self.db, CF_META), KEY_TIP, tip_row(block));
+        if !leaves.is_empty() {
+            batch.put_cf(cf(&self.db, CF_BLOCK), key([block.number]), block.hash);
+        }
 
         let leaf_count = reader.leaf_count()?;
         // The live peaks and their heights, the lowest last.
@@ -161,19 +182,21 @@ impl Store {
         Ok(self.db.write(batch)?)
     }
 
-    /// Take back every leaf past `block`, where the chain was cut.
-    pub(super) fn truncate(&mut self, block: u64) -> eyre::Result<()> {
+    /// Take back every leaf past `block` and the tip to it; every leaf and the tip without one.
+    pub(super) fn truncate(&mut self, block: Option<BlockNumHash>) -> eyre::Result<()> {
+        let _kept = self.kept.write();
         let reader = self.reader();
-        if reader.tip()? <= Some(block) {
-            return Ok(());
-        }
         let mut batch = WriteBatch::default();
-        batch.put_cf(cf(&self.db, CF_META), KEY_TIP, key([block]));
+        match block {
+            Some(block) => batch.put_cf(cf(&self.db, CF_META), KEY_TIP, tip_row(block)),
+            None => batch.delete_cf(cf(&self.db, CF_META), KEY_TIP),
+        }
         for index in (0..reader.leaf_count()?).rev() {
             let leaf = reader.leaf(index)?;
-            if leaf.block_number <= block {
+            if block.is_some_and(|block| leaf.block_number <= block.number) {
                 break;
             }
+            batch.delete_cf(cf(&self.db, CF_BLOCK), key([leaf.block_number]));
             let (registry_id, record_id) = (leaf.registry_id, leaf.record_id);
             match leaf.content {
                 Content::Record { checksum, .. } => {
@@ -204,8 +227,27 @@ impl Store {
 
 impl Reader {
     /// The block the index holds every leaf up to; none before the first.
-    pub(super) fn tip(&self) -> eyre::Result<Option<u64>> {
-        self.index_at(CF_META, KEY_TIP)
+    pub(super) fn tip(&self) -> eyre::Result<Option<BlockNumHash>> {
+        let Some(row) = self.db.get_cf(cf(&self.db, CF_META), KEY_TIP)? else {
+            return Ok(None);
+        };
+        let number = last_u64(&row)?;
+        let hash = B256::try_from(&row[..row.len() - 8])?;
+        Ok(Some(BlockNumHash::new(number, hash)))
+    }
+
+    /// The blocks that hold leaves, the newest first.
+    pub(super) fn leaf_blocks(&self) -> impl Iterator<Item = eyre::Result<BlockNumHash>> {
+        let rows = self
+            .db
+            .iterator_cf(cf(&self.db, CF_BLOCK), IteratorMode::End);
+        rows.map(|row| {
+            let (number, hash) = row?;
+            Ok(BlockNumHash::new(
+                last_u64(&number)?,
+                B256::try_from(&hash[..])?,
+            ))
+        })
     }
 
     /// Wait for the index to hold `block`, one the node has, unless it is far from it.
@@ -213,7 +255,7 @@ impl Reader {
         let started = Instant::now();
         while started.elapsed() < PATIENCE {
             match self.tip()? {
-                Some(tip) if tip < block && block - tip <= NEAR => {
+                Some(tip) if tip.number < block && block - tip.number <= NEAR => {
                     sleep(Duration::from_millis(1));
                 }
                 _ => break,
@@ -393,6 +435,11 @@ pub(super) mod tests {
         }
     }
 
+    /// Block `number`, of a hash no other has.
+    pub(in crate::record) fn hashed(number: u64) -> BlockNumHash {
+        BlockNumHash::new(number, keccak256(number.to_be_bytes()))
+    }
+
     pub(in crate::record) fn store() -> eyre::Result<(tempfile::TempDir, Store)> {
         let dir = tempfile::tempdir()?;
         let store = Store::open(dir.path(), 7872, Address::ZERO)?;
@@ -420,11 +467,11 @@ pub(super) mod tests {
         let (_dir, mut store) = store()?;
         for block in 0..=4 {
             let of_block = leaves.iter().filter(|leaf| leaf.block_number == block);
-            store.append(block, of_block.cloned().collect())?;
+            store.append(hashed(block), of_block.cloned().collect())?;
         }
 
         let reader = store.reader();
-        assert_eq!((reader.tip()?, reader.leaf_count()?), (Some(4), 13));
+        assert_eq!((reader.tip()?, reader.leaf_count()?), (Some(hashed(4)), 13));
         let hashes: Vec<_> = leaves.iter().map(|l| hash_leaf(l.commitment())).collect();
         let pair = |i: usize| hash_merge(hashes[i], hashes[i + 1]);
         let four = |i: usize| hash_merge(pair(i), pair(i + 2));
@@ -450,18 +497,41 @@ pub(super) mod tests {
         let (_dir, mut store) = store()?;
         let mut after = vec![];
         for (block, leaves) in (1..).zip(&blocks) {
-            store.append(block, leaves.clone())?;
+            store.append(hashed(block), leaves.clone())?;
             after.push(rows(&store));
         }
+        let held = store
+            .reader()
+            .leaf_blocks()
+            .collect::<eyre::Result<Vec<_>>>()?;
+        assert_eq!(held, [4, 3, 2, 1].map(hashed));
         for block in [4, 3, 2, 1] {
-            store.truncate(block)?;
+            store.truncate(Some(hashed(block)))?;
             assert_eq!(rows(&store), after[block as usize - 1], "cut to {block}");
         }
         // And the same blocks write the same again.
         for (block, leaves) in (2..).zip(&blocks[1..]) {
-            store.append(block, leaves.clone())?;
+            store.append(hashed(block), leaves.clone())?;
         }
         assert_eq!(rows(&store), after[3]);
+
+        store.truncate(None)?;
+        assert_eq!(rows(&store), []);
+        Ok(())
+    }
+
+    #[test]
+    fn a_cut_waits_for_the_reads_under_way() -> eyre::Result<()> {
+        let (_dir, mut store) = store()?;
+        store.append(hashed(1), vec![record(1, 5, 1, "a")])?;
+        let reader = store.reader();
+        let kept = reader.kept.read();
+        let cutting = std::thread::spawn(move || store.truncate(None));
+        sleep(Duration::from_millis(50));
+        assert_eq!(reader.leaf_count()?, 1);
+        drop(kept);
+        cutting.join().unwrap()?;
+        assert_eq!(reader.leaf_count()?, 0);
         Ok(())
     }
 
@@ -469,14 +539,14 @@ pub(super) mod tests {
     fn status_changes_are_numbered_in_their_registry() -> eyre::Result<()> {
         let (_dir, mut store) = store()?;
         store.append(
-            1,
+            hashed(1),
             vec![
                 status(1, 5, 1, 1, "x"),
                 status(1, 6, 1, 1, "x"),
                 status(1, 5, 2, 1, "x"),
             ],
         )?;
-        store.append(2, vec![status(2, 5, 1, 1, "y")])?;
+        store.append(hashed(2), vec![status(2, 5, 1, 1, "y")])?;
         let reader = store.reader();
         for (registry_id, change, leaf) in [(5, 1, 0), (6, 1, 1), (5, 2, 2), (5, 3, 3)] {
             assert_eq!(reader.change(registry_id, change)?, Some(leaf));
@@ -503,7 +573,7 @@ pub(super) mod tests {
             record(1, 5, 9, "a"),
             record(1, 5, 3, "b"),
         ];
-        store.append(1, held.to_vec())?;
+        store.append(hashed(1), held.to_vec())?;
         let reader = store.reader();
         for newest in [false, true] {
             assert_eq!(
@@ -524,7 +594,7 @@ pub(super) mod tests {
         let (_dir, mut store) = store()?;
         let many = MOST_WITH as u64 + 1;
         let leaves = (1..=many).map(|id| record(1, 5, id, "a")).collect();
-        store.append(1, leaves)?;
+        store.append(hashed(1), leaves)?;
         let reader = store.reader();
         let ids = |newest| {
             let rows = reader.records_with("a", Some(5), newest);
@@ -539,7 +609,7 @@ pub(super) mod tests {
     fn an_index_of_another_chain_starts_over() -> eyre::Result<()> {
         let dir = tempfile::tempdir()?;
         let open = |chain_id| Store::open(dir.path(), chain_id, Address::ZERO);
-        open(7872)?.append(1, vec![record(1, 5, 1, "a")])?;
+        open(7872)?.append(hashed(1), vec![record(1, 5, 1, "a")])?;
         assert_eq!(open(7872)?.reader().leaf_count()?, 1);
         let other = open(787223)?.reader();
         assert_eq!((other.tip()?, other.leaf_count()?), (None, 0));
@@ -550,13 +620,13 @@ pub(super) mod tests {
     fn a_reader_waits_for_a_block_about_to_be_indexed() -> eyre::Result<()> {
         let (_dir, mut store) = store()?;
         let reader = store.reader();
-        store.append(1, vec![])?;
+        store.append(hashed(1), vec![])?;
         let indexing = std::thread::spawn(move || {
             sleep(Duration::from_millis(50));
-            store.append(3, vec![])
+            store.append(hashed(3), vec![])
         });
         reader.reach(3)?;
-        assert_eq!(reader.tip()?, Some(3));
+        assert_eq!(reader.tip()?, Some(hashed(3)));
         indexing.join().unwrap()?;
 
         // Not for one it holds or is far from, and not for ever.

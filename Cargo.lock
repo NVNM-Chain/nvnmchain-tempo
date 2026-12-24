@@ -14477,6 +14477,7 @@ name = "tempo-anchoring-index"
 version = "1.19.3"
 dependencies = [
  "alloy-consensus",
+ "alloy-eips",
  "alloy-primitives",
  "alloy-sol-types",
  "clap",
@@ -14484,6 +14485,7 @@ dependencies = [
  "futures",
  "jiff",
  "jsonrpsee",
+ "parking_lot 0.12.5",
  "reth-ethereum",
  "reth-node-api",
  "reth-node-core",
