@@ -66,9 +66,6 @@ where
         }
     };
     for number in tip.number + 1..=best {
-        let receipts = provider.receipts_by_block(number.into())?.ok_or_else(|| {
-            eyre::eyre!("block {number} has no receipts: the record index cannot skip pruned ones")
-        })?;
         let header = provider
             .sealed_header(number)?
             .ok_or_else(|| eyre::eyre!("block {number} has no header"))?;
@@ -76,6 +73,16 @@ where
         if header.parent_hash() != tip.hash {
             break;
         }
+        // Read by its hash, the receipts and the state are this block's whatever the node does
+        // meanwhile. If it replaces the block, the next call reads the one in its place.
+        let block = header.num_hash();
+        let replaced = || eyre::Ok(provider.block_hash(number)? != Some(block.hash));
+        let Some(receipts) = provider.receipts_by_block(block.hash.into())? else {
+            if replaced()? {
+                break;
+            }
+            eyre::bail!("block {number} has no receipts: the record index cannot skip pruned ones");
+        };
         let logs = receipts
             .iter()
             .flat_map(|receipt| receipt.logs())
@@ -83,7 +90,10 @@ where
         let leaves = leaves(number, header.timestamp(), logs);
         // A build whose leaves these events do not tell of is one this cannot index.
         if !leaves.is_empty() {
-            let state = provider.history_by_block_number(number)?;
+            let state = match provider.history_by_block_hash(block.hash) {
+                Err(_) if replaced()? => break,
+                state => state?,
+            };
             let (count, _) = tree(&Storage::new(&*state, contract))?;
             let held = reader.leaf_count()?;
             eyre::ensure!(
@@ -91,7 +101,7 @@ where
                 "block {number}: the contract has {count} leaves, not what its events add up to"
             );
         }
-        tip = header.num_hash();
+        tip = block;
         store.append(tip, leaves)?;
     }
     Ok(())
@@ -393,17 +403,41 @@ mod tests {
         Ok(())
     }
 
+    /// As when the node replaces a block between two reads of it.
+    #[test]
+    fn a_block_replaced_while_it_is_read_is_not_indexed() -> eyre::Result<()> {
+        let provider = chain(1, 2, [None, Some(vec![]), Some(vec![record(1)])]);
+        // Its header is another's than the one its receipts are under.
+        let mut headers = provider.headers.lock();
+        let read = headers.values_mut().find(|header| header.number() == 2);
+        read.expect("block 2").inner.gas_used = 1;
+        drop(headers);
+
+        let (_dir, mut store) = store()?;
+        catch_up(&provider, &mut store, Address::ZERO)?;
+        assert_eq!(held(&store)?, (block(&provider, 1), 0));
+        Ok(())
+    }
+
     /// As when the node replaces the tip while the blocks past it are read.
     #[test]
     fn a_block_on_another_than_the_tip_is_not_indexed() -> eyre::Result<()> {
         let provider = chain(1, 2, [None, Some(vec![])]);
         let (_dir, mut store) = store()?;
         catch_up(&provider, &mut store, Address::ZERO)?;
+        // Block 2 comes on another block 1, and the index's is back in its place.
+        let tip = provider.headers.lock().clone();
+        provider
+            .headers
+            .lock()
+            .retain(|_, header| header.number() != 1);
+        add(&provider, 1, Some(vec![elsewhere()]));
         add(&provider, 2, Some(vec![record(1)]));
-        let mut headers = provider.headers.lock();
-        let next = headers.values_mut().find(|header| header.number() == 2);
-        next.expect("block 2").inner.parent_hash = B256::repeat_byte(1);
-        drop(headers);
+        provider
+            .headers
+            .lock()
+            .retain(|_, header| header.number() != 1);
+        provider.headers.lock().extend(tip);
 
         catch_up(&provider, &mut store, Address::ZERO)?;
         assert_eq!(held(&store)?, (block(&provider, 1), 0));
