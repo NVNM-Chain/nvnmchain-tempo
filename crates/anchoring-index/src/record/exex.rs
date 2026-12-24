@@ -10,7 +10,12 @@ use reth_storage_api::{BlockNumReader, HeaderProvider, ReceiptProvider, StatePro
 use tempo_primitives::TempoPrimitives;
 use tracing::info;
 
-use super::{Store, leaf::leaves, query::tree};
+use super::{
+    Store,
+    leaf::leaves,
+    mmr::heights,
+    query::{peaks, tree},
+};
 use crate::state::Storage;
 
 /// Bring the index to the node's chain: take back what the node replaced, then read the receipts
@@ -39,13 +44,19 @@ where
             }
         }
         store.truncate(kept)?;
-        // If the contract counts as many leaves at the old tip, or the head below it, no block
-        // up to there holds another, and none is read again.
+        // If the contract's tree at the old tip, or the head below it, is the leaves kept, no
+        // block up to there holds another, and none is read again. As many leaves would not do:
+        // the node may have replaced a kept block since.
         let number = tip.number.min(best);
         if let Some(hash) = provider.block_hash(number)? {
             let state = provider.history_by_block_hash(hash)?;
-            let (count, _) = tree(&Storage::new(&*state, contract))?;
-            if count == reader.leaf_count()? {
+            let words = Storage::new(&*state, contract);
+            let (count, _) = tree(&words)?;
+            let peak = |height| reader.node(height, (count >> height) - 1);
+            if count == reader.leaf_count()?
+                && peaks(&words, count)?
+                    == heights(count).map(peak).collect::<eyre::Result<Vec<_>>>()?
+            {
                 store.append(BlockNumHash::new(number, hash), vec![])?;
             }
         }
@@ -197,6 +208,18 @@ mod tests {
             metadata: String::new(),
             status: String::new(),
         })
+    }
+
+    /// The contract's peaks, in every block's state, are those of the leaves the index holds.
+    fn agree(provider: &MockEthProvider<TempoPrimitives>, store: &Store) {
+        let reader = store.reader();
+        let count = reader.leaf_count().unwrap();
+        let peaks = heights(count).map(|height| {
+            let peak = reader.node(height, (count >> height) - 1).unwrap();
+            (B256::from(U256::from(13 + height)), peak.into())
+        });
+        let contract = provider.accounts.lock()[&Address::ZERO].clone();
+        provider.add_account(Address::ZERO, contract.extend_storage(peaks));
     }
 
     /// A record of another contract.
@@ -382,12 +405,33 @@ mod tests {
         catch_up(&was, &mut store, Address::ZERO)?;
 
         let now = chain(1, 1, [None, first.clone(), None, None]);
+        agree(&now, &store);
         catch_up(&now, &mut store, Address::ZERO)?;
         assert_eq!(held(&store)?, (block(&now, 3), 1));
 
         let unwound = chain(1, 1, [None, first, None]);
+        agree(&unwound, &store);
         catch_up(&unwound, &mut store, Address::ZERO)?;
         assert_eq!(held(&store)?, (block(&unwound, 2), 1));
+        Ok(())
+    }
+
+    /// As when the node replaces a kept block by one with as many leaves, where their count alone
+    /// would pass the blocks after it unread.
+    #[test]
+    fn an_index_reads_on_where_the_contract_holds_other_leaves() -> eyre::Result<()> {
+        let first = Some(vec![record(1)]);
+        let was = chain(1, 1, [None, first.clone(), Some(vec![elsewhere()])]);
+        let (_dir, mut store) = store()?;
+        catch_up(&was, &mut store, Address::ZERO)?;
+
+        // One leaf here too, under another peak than the index's.
+        let now = chain(1, 1, [None, first, None]);
+        let error = catch_up(&now, &mut store, Address::ZERO).unwrap_err();
+        assert!(
+            error.to_string().starts_with("block 2 has no receipts"),
+            "{error}"
+        );
         Ok(())
     }
 

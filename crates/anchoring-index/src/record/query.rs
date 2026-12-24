@@ -88,6 +88,13 @@ pub(super) fn tree(words: &impl Words) -> eyre::Result<(u64, u64)> {
     Ok((leaf_count, since))
 }
 
+/// The contract's peaks over `leaf_count` leaves, the highest first.
+pub(super) fn peaks(words: &impl Words, leaf_count: u64) -> eyre::Result<Vec<B256>> {
+    heights(leaf_count)
+        .map(|height| Ok(words.word(PEAKS + U256::from(height))?.into()))
+        .collect()
+}
+
 pub(super) fn counts(words: &impl Words, registry_id: u64) -> eyre::Result<Counts> {
     let [records, status_changes, ..] = words.word(mapped(registry_id, RECORD_COUNT))?.into_limbs();
     Ok(Counts {
@@ -321,9 +328,7 @@ impl<'a, W: Words> View<'a, W> {
         }
         let leaf = self.reader.leaf(index)?;
 
-        let peaks = heights(self.leaf_count)
-            .map(|height| Ok(self.words.word(PEAKS + U256::from(height))?.into()))
-            .collect::<eyre::Result<Vec<B256>>>()?;
+        let peaks = peaks(self.words, self.leaf_count)?;
         let (height, higher) = tree_of(self.leaf_count, index);
         let siblings = (0..height)
             .map(|height| self.reader.node(height, (index >> height) ^ 1))
