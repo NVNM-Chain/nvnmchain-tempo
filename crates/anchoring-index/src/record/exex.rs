@@ -11,7 +11,7 @@ use reth_storage_api::{
     errors::provider::ProviderError,
 };
 use tempo_primitives::TempoPrimitives;
-use tracing::info;
+use tracing::{error, info};
 
 use super::{
     Store,
@@ -140,7 +140,9 @@ where
     Ok(())
 }
 
-/// Run the index until the node shuts down.
+/// Run the index until the node shuts down. A block it cannot have, such as one whose receipts
+/// are pruned, stops it for good, as every later one would fail the same way: the node goes on,
+/// and the RPC says why.
 pub async fn run<Node>(
     mut ctx: ExExContext<Node>,
     mut store: Store,
@@ -149,24 +151,35 @@ pub async fn run<Node>(
 where
     Node: FullNodeComponents<Types: NodeTypes<Primitives = TempoPrimitives>>,
 {
-    catch_up(ctx.provider(), &mut store, contract)?;
-    info!(
-        target: "tempo::anchoring_index",
-        tip = ?store.reader().tip()?,
-        leaves = store.reader().leaf_count()?,
-        "anchoring record index caught up with the chain",
-    );
+    let reader = store.reader();
+    let stop = |error: eyre::Report| {
+        error!(target: "tempo::anchoring_index", %error, "anchoring record index stopped");
+        reader.stopped.get_or_init(|| error.to_string());
+    };
+    match catch_up(ctx.provider(), &mut store, contract) {
+        Ok(()) => info!(
+            target: "tempo::anchoring_index",
+            tip = ?reader.tip()?,
+            leaves = reader.leaf_count()?,
+            "anchoring record index caught up with the chain",
+        ),
+        Err(error) => stop(error),
+    }
 
     while let Some(notification) = ctx.notifications.next().await {
         let notification = notification?;
-        // An error is a block the index cannot have, such as one whose receipts are pruned: every
-        // later one would fail the same way.
-        catch_up(ctx.provider(), &mut store, contract)?;
+        if reader.stopped.get().is_none()
+            && let Err(error) = catch_up(ctx.provider(), &mut store, contract)
+        {
+            stop(error);
+        }
 
         // Not past the tip: a batch being synced is ahead of the head the index follows, and
-        // reth prunes receipts up to the height finished.
+        // reth prunes receipts up to the height finished. All of it once the index stopped,
+        // which needs none.
         if let Some(committed) = notification.committed_chain()
-            && store.reader().tip()?.map(|tip| tip.number) >= Some(committed.tip().number())
+            && (reader.stopped.get().is_some()
+                || reader.tip()?.map(|tip| tip.number) >= Some(committed.tip().number()))
         {
             ctx.events
                 .send(ExExEvent::FinishedHeight(committed.tip().num_hash()))?;

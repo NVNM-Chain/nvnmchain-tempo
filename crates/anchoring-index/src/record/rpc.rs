@@ -155,12 +155,18 @@ impl<Provider> RecordsRpc<Provider> {
 impl<Provider: StateProviderFactory> RecordsRpc<Provider> {
     /// Reads the contract's storage at `block`, by default the head, and answers with that block
     /// too. Blocks while it waits for the index. Refuses a block the index does not reach, where
-    /// a record that exists could be missing, and an index whose tip the node has replaced.
+    /// a record that exists could be missing, an index whose tip the node has replaced, and one
+    /// that stopped.
     fn at<T>(
         &self,
         block: Option<u64>,
         read: impl FnOnce(&Storage<'_>) -> eyre::Result<T>,
     ) -> RpcResult<(T, u64)> {
+        if let Some(reason) = self.index.stopped.get() {
+            return Err(internal_rpc_err(format!(
+                "the anchoring record index stopped: {reason}"
+            )));
+        }
         let head = self.provider.best_block_number().map_err(internal)?;
         let block = block.unwrap_or(head);
         self.index.reach(block.min(head)).map_err(internal)?;
@@ -417,6 +423,18 @@ mod tests {
         let error = call(&rpc, "getRecords", params).await.unwrap_err();
         let reason = "the anchoring record index is behind a reorg";
         assert!(error.contains(reason), "{error}");
+    }
+
+    #[tokio::test]
+    async fn an_index_that_stopped_says_why() {
+        let (rpc, mut store, _dir) = node();
+        store.append(hashed(7), vec![]).unwrap();
+        let reason = "block 8 has no receipts";
+        rpc.index.stopped.get_or_init(|| reason.to_string());
+        let params = json!({"registryId": 1});
+        let error = call(&rpc, "getRecords", params).await.unwrap_err();
+        let said = "the anchoring record index stopped: block 8 has no receipts";
+        assert!(error.contains(said), "{error}");
     }
 
     #[test]

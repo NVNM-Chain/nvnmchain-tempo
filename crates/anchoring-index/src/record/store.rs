@@ -7,7 +7,7 @@
 
 use std::{
     path::Path,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -65,6 +65,7 @@ pub(super) const MOST_WITH: usize = 10_000;
 pub struct Store {
     db: Arc<DB>,
     kept: Arc<RwLock<()>>,
+    stopped: Arc<OnceLock<String>>,
 }
 
 /// The read half, shared by every request.
@@ -74,6 +75,8 @@ pub struct Reader {
     /// Held for reading, it keeps the leaves there are: [`Store::truncate`] waits for it, and
     /// what [`Store::append`] adds moves none of them.
     pub(super) kept: Arc<RwLock<()>>,
+    /// Why the index stopped, once it has: it reads no block past its tip from then on.
+    pub(super) stopped: Arc<OnceLock<String>>,
 }
 
 fn key<const N: usize>(parts: [u64; N]) -> Vec<u8> {
@@ -112,6 +115,7 @@ impl Store {
         Ok(Self {
             db: Arc::new(db),
             kept: Arc::default(),
+            stopped: Arc::default(),
         })
     }
 
@@ -119,6 +123,7 @@ impl Store {
         Reader {
             db: self.db.clone(),
             kept: self.kept.clone(),
+            stopped: self.stopped.clone(),
         }
     }
 
