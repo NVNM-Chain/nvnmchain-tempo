@@ -4,10 +4,13 @@
 //! names in RocksDB ([`store`]), level with state ([`exex`]), and serves prefix, suffix and
 //! contains over RPC ([`rpc`]). Rows are read back out of the contract, so the index can be
 //! deleted and rebuilt without touching consensus state.
+//!
+//! [`content`] is a second index, of compact registries' records.
 
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 
 pub mod args;
+pub mod content;
 pub mod exex;
 pub mod rpc;
 pub mod state;

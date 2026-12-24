@@ -51,13 +51,16 @@ pub use transaction_error::{FeePaymentError, TempoInvalidTransaction};
 #[cfg(feature = "genesis")]
 pub mod genesis;
 use core::num::NonZeroU64;
-use std::{borrow::Cow, sync::Arc};
+use std::{
+    borrow::Cow,
+    sync::{Arc, OnceLock},
+};
 
 use alloy_consensus::BlockHeader as _;
 use alloy_eips::eip7840::BlobParams;
 use alloy_primitives::{Address, U256};
 use evm2::{
-    ExecutionConfig,
+    EvmFeatures, ExecutionConfig,
     env::BlockEnv,
     evm::{Database, Db, DynDatabase, precompile::PrecompileProvider},
 };
@@ -77,6 +80,15 @@ use tempo_primitives::{Block, TempoHeader, TempoPrimitives, TempoReceipt, TempoT
 
 #[cfg(feature = "engine")]
 use rayon as _;
+
+/// Wraps the precompiles of an EVM whose block gas limit check is off: the one reth builds for
+/// an `eth_call`, which no block can come from. Set once at startup.
+pub static CALL_PRECOMPILES: OnceLock<Box<PrecompilesWrapper>> = OnceLock::new();
+
+/// Wraps the precompiles an EVM is built with.
+pub type PrecompilesWrapper = dyn Fn(Box<dyn PrecompileProvider<TempoEvmTypes>>) -> Box<dyn PrecompileProvider<TempoEvmTypes>>
+    + Send
+    + Sync;
 
 /// Fully resolved Tempo execution environment.
 pub type TempoEvmEnv = EthEvmEnv<TempoEvmTypes>;
@@ -170,6 +182,13 @@ impl TempoEvmConfig {
     where
         DB: DynDatabase + 'a,
     {
+        let features = env.version.features;
+        let precompiles = match CALL_PRECOMPILES.get() {
+            Some(wrap) if !features.contains(EvmFeatures::BLOCK_GAS_LIMIT_CHECK) => {
+                wrap(precompiles)
+            }
+            _ => precompiles,
+        };
         #[cfg_attr(not(feature = "jit"), allow(unused_mut))]
         let mut evm = evm2::Evm::new_with_execution_config_and_ext(
             ExecutionConfig::for_spec_and_version(env.spec, env.version),
@@ -582,6 +601,50 @@ mod tests {
             )
             .unwrap();
         assert_eq!(evm_env.block.ext.proposer_public_key, Some(proposer));
+    }
+
+    /// The EVM a block is executed or built in keeps the block gas limit check, which reth drops
+    /// for an `eth_call`'s: [`CALL_PRECOMPILES`] reaches the last alone.
+    #[test]
+    fn test_call_precompiles_reach_no_block() {
+        // No other test builds an EVM without the check, so none loses its precompiles to this.
+        let none = |_| -> Box<dyn PrecompileProvider<_>> { Box::new(NoPrecompiles::default()) };
+        assert!(CALL_PRECOMPILES.set(Box::new(none)).is_ok());
+
+        let evm_config = TempoEvmConfig::new(test_chainspec());
+        let wrapped = |env: TempoEvmEnv| {
+            let plain = ConfigureEvm::evm_with_env(&evm_config, EmptyDB::default(), env.clone());
+            let cache = Default::default();
+            let cached =
+                evm_config.evm_with_precompile_cache(EmptyDB::default(), env, cache, false);
+            [plain, cached].map(|evm| evm.precompiles().addresses().is_empty())
+        };
+        let parent = TempoHeader::default();
+        let attributes = TempoNextBlockEnvAttributes {
+            inner: NextBlockEnvAttributes {
+                timestamp: 1000,
+                suggested_fee_recipient: Address::ZERO,
+                prev_randao: B256::ZERO,
+                gas_limit: 30_000_000,
+                parent_beacon_block_root: None,
+                withdrawals: None,
+                extra_data: Default::default(),
+                slot_number: None,
+            },
+            general_gas_limit: 10_000_000,
+            shared_gas_limit: 3_000_000,
+            timestamp_millis_part: 0,
+            consensus_context: None,
+        };
+        let mut env = evm_config.evm_env(&parent).unwrap();
+        assert_eq!(wrapped(env.clone()), [false; 2], "executed");
+        let built = evm_config.next_evm_env(&parent, &attributes).unwrap();
+        assert_eq!(wrapped(built), [false; 2], "built");
+
+        env.version
+            .features
+            .remove(EvmFeatures::BLOCK_GAS_LIMIT_CHECK);
+        assert_eq!(wrapped(env), [true; 2], "called");
     }
 
     #[test]
