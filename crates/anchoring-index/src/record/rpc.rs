@@ -217,13 +217,12 @@ impl<Provider: StateProviderFactory> RecordsRpc<Provider> {
     fn registries(&self, params: RegistriesParams) -> RpcResult<RegistriesResponse> {
         let ((registries, total), block_number) = self.at(params.block_number, |words| {
             let count = state::registry_count(words)?;
+            let page = |total| query::page(total, params.offset, params.limit, params.reverse);
             let (ids, total) = match params.registry_id {
-                Some(id) if (1..=count).contains(&id) => (vec![id], 1),
+                // A page of the one registry, as of any other number of them.
+                Some(id) if (1..=count).contains(&id) => (page(1).iter().map(|_| id).collect(), 1),
                 Some(_) => (vec![], 0),
-                None => (
-                    query::page(count, params.offset, params.limit, params.reverse),
-                    count,
-                ),
+                None => (page(count), count),
             };
             let registries = ids
                 .into_iter()
@@ -369,6 +368,7 @@ mod tests {
             (json!({}), json!([one, two, three]), 3),
             (json!({"reverse": true, "limit": 1}), json!([three]), 3),
             (json!({"registryId": 2}), json!([two]), 1),
+            (json!({"registryId": 2, "offset": 1}), json!([]), 1),
             (json!({"registryId": 0}), json!([]), 0),
             (json!({"registryId": 4}), json!([]), 0),
         ] {

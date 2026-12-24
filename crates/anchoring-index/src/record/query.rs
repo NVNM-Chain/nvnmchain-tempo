@@ -143,7 +143,8 @@ impl<'a, W: Words> View<'a, W> {
             (Some(registry_id), None, Some(record_id)) => {
                 let record = self.record(registry_id, record_id, params.index)?;
                 let total = u64::from(record.is_some());
-                (record.into_iter().collect(), total)
+                // A page of the one record, as of any other number of them.
+                (page(total).zip(record).map(|(_, one)| one).collect(), total)
             }
             _ if params.index.is_some() => return Ok(None),
             (Some(registry_id), None, None) => {
@@ -510,6 +511,7 @@ pub(super) mod tests {
         let (one, two) = ((5, 1, 1), (5, 2, 1));
         for (params, ids, total) in [
             (by_id(2), vec![two], 1),
+            (paged(1, 1, false, by_id(2)), vec![], 1),
             (registry(5), vec![one, two], 2),
             (paged(1, 1, false, registry(5)), vec![two], 2),
             (paged(0, 1, true, registry(5)), vec![two], 2),
