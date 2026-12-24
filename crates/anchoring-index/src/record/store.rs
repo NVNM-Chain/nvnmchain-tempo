@@ -319,8 +319,9 @@ impl Reader {
 
     /// The registry and id of each record that anchors `checksum`, in order; of `registry_id`'s
     /// alone if it names one, and of any registry only up to the record `last_of` gives for it.
-    /// Those in the first [`MOST_WITH`] rows it reads, or the last if `newest`; an error if they
-    /// hold none and rows are left.
+    /// The first [`MOST_WITH`] of them, or the last if `newest`. An error once it has passed
+    /// more registries than that whose other records are later ones: what it found would not
+    /// be all there was.
     pub(super) fn records_with(
         &self,
         checksum: &str,
@@ -341,11 +342,10 @@ impl Reader {
         let mut found = Vec::new();
         // The registry the rows are at and its last record.
         let mut at = None;
-        let mut ended = false;
-        for _ in 0..MOST_WITH {
+        let mut passed = 0;
+        while found.len() < MOST_WITH {
             let row = rows.next().transpose()?;
             let Some((key, _)) = row.filter(|(key, _)| key.starts_with(&prefix)) else {
-                ended = true;
                 break;
             };
             let (registry, record_id) = key.split_at(key.len() - 8);
@@ -359,16 +359,17 @@ impl Reader {
                 found.push((registry, record_id));
                 continue;
             }
+            passed += 1;
+            eyre::ensure!(
+                passed <= MOST_WITH,
+                "more than {MOST_WITH} registries anchored this checksum after the block: name one to look in it"
+            );
             // The registry's other rows this way are past it too: on to its last record, or
             // to the next registry.
             let next = if newest { last } else { u64::MAX };
             let next = sum_key(checksum, &[registry, next]);
             rows.set_mode(IteratorMode::From(&next, direction));
         }
-        eyre::ensure!(
-            ended || !found.is_empty(),
-            "{MOST_WITH} registries anchored this checksum only after the block: name one to look in it"
-        );
         if newest {
             found.reverse();
         }
@@ -619,23 +620,26 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn none_is_no_answer_while_rows_are_left() -> eyre::Result<()> {
+    fn a_lookup_past_too_many_later_registries_is_refused() -> eyre::Result<()> {
         let (_dir, mut store) = store()?;
-        let many = MOST_WITH as u64 + 1;
+        let many = MOST_WITH as u64 + 2;
         let leaves = (1..=many).map(|registry_id| record(1, registry_id, 1, "a"));
         store.append(hashed(1), leaves.collect())?;
         let reader = store.reader();
-        // As of a block where the last registry alone had anchored it.
-        let held = |registry_id, newest| {
-            let last_of = |registry| Ok(u64::from(registry == many));
+        // As of a block where the last registry had anchored it, and the first if `first`.
+        let held = |registry_id, newest, first| {
+            let last_of = |registry| Ok(u64::from(registry == many || first && registry == 1));
             reader.records_with("a", registry_id, newest, last_of)
         };
-        assert_eq!(held(None, true)?, [(many, 1)]);
-        assert_eq!(held(Some(many), false)?, [(many, 1)]);
-        assert_eq!(
-            held(None, false).unwrap_err().to_string(),
-            "10000 registries anchored this checksum only after the block: name one to look in it"
-        );
+        for newest in [false, true] {
+            assert_eq!(held(None, newest, true)?, [(1, 1), (many, 1)]);
+            // One registry more to pass, and what was found is no answer.
+            assert_eq!(
+                held(None, newest, false).unwrap_err().to_string(),
+                "more than 10000 registries anchored this checksum after the block: name one to look in it"
+            );
+        }
+        assert_eq!(held(Some(many), false, false)?, [(many, 1)]);
         Ok(())
     }
 
