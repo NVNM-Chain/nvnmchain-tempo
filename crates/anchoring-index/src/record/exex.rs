@@ -83,13 +83,16 @@ where
             }
             eyre::bail!("block {number} has no receipts: the record index cannot skip pruned ones");
         };
-        let logs = receipts
+        let mut logs = receipts
             .iter()
             .flat_map(|receipt| receipt.logs())
-            .filter(|log| log.address == contract);
+            .filter(|log| log.address == contract)
+            .peekable();
+        let emitted = logs.peek().is_some();
         let leaves = leaves(number, header.timestamp(), logs);
-        // A build whose leaves these events do not tell of is one this cannot index.
-        if !leaves.is_empty() {
+        // A build whose leaves its events do not tell of is one this cannot index: checked
+        // wherever the contract emits, as no build adds a leaf without an event.
+        if emitted {
             let state = match provider.history_by_block_hash(block.hash) {
                 Err(_) if replaced()? => break,
                 state => state?,
@@ -330,14 +333,14 @@ mod tests {
         );
         assert_eq!(reader.leaf(2)?.record_id, 3);
 
-        // A leaf the contract counts and no event tells of.
-        count(&provider, 5, 1);
-        add(&provider, 3, Some(vec![record(4)]));
+        // A leaf the contract counts and no event this knows tells of.
+        count(&provider, 4, 1);
+        add(&provider, 3, Some(vec![status("Unmarked")]));
         let error = catch_up(&provider, &mut store, Address::ZERO).unwrap_err();
         assert!(
             error
                 .to_string()
-                .starts_with("block 3: the contract has 5 leaves"),
+                .starts_with("block 3: the contract has 4 leaves"),
             "{error}"
         );
         Ok(())
