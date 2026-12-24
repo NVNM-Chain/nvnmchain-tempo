@@ -84,17 +84,22 @@ pub fn registry(words: &impl Words, id: u64) -> eyre::Result<Registry> {
     })
 }
 
-/// `keccak256(key . slot)`, the key padded to a word.
 fn base(id: u64) -> U256 {
+    mapped(id, U256::from(REGISTRIES_SLOT))
+}
+
+/// Where a `mapping(uint64 => ..)` at `slot` keeps `key`: `keccak256(key . slot)`, the key
+/// padded to a word.
+pub(crate) fn mapped(key: u64, slot: U256) -> U256 {
     let mut input = [0u8; 64];
-    input[24..32].copy_from_slice(&id.to_be_bytes());
-    input[32..].copy_from_slice(&U256::from(REGISTRIES_SLOT).to_be_bytes::<32>());
+    input[24..32].copy_from_slice(&key.to_be_bytes());
+    input[32..].copy_from_slice(&slot.to_be_bytes::<32>());
     U256::from_be_bytes(keccak256(input).0)
 }
 
 /// A Solidity `string`: in the word under 32 bytes, else at `keccak256(slot)` with the word
 /// holding twice its length; the low bit says which.
-fn string(words: &impl Words, slot: U256) -> eyre::Result<String> {
+pub(crate) fn string(words: &impl Words, slot: U256) -> eyre::Result<String> {
     let word = words.word(slot)?;
     let bytes = word.to_be_bytes::<32>();
     if bytes[31] & 1 == 0 {

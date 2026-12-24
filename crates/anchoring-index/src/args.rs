@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use clap::Args;
 
 #[derive(Debug, Clone, Default, Args, PartialEq, Eq)]
-#[command(next_help_heading = "Anchoring name index")]
+#[command(next_help_heading = "Anchoring indexes")]
 pub struct AnchoringIndexArgs {
     /// Index the anchoring contract's registry names and serve
     /// `anchoring_searchRegistriesByName` from them. Off by default: the contract answers an
@@ -25,4 +25,24 @@ pub struct AnchoringIndexArgs {
         value_name = "PATH"
     )]
     pub path: Option<PathBuf>,
+
+    /// Index the records the anchoring contract emits, and serve `anchoring_getRecords`,
+    /// `anchoring_getRegistries` and `anchoring_getProof`. Off by default. Turn it on before the
+    /// contract stops storing records: later, it needs the state and receipts since then.
+    #[arg(
+        id = "anchoring.record-index",
+        long = "anchoring.record-index",
+        default_value_t = false
+    )]
+    pub records: bool,
+
+    /// Where the record index lives; a relative path resolves under the datadir. Deleting it
+    /// costs a rebuild from the receipts.
+    #[arg(
+        id = "anchoring.record-index.path",
+        long = "anchoring.record-index.path",
+        requires = "anchoring.record-index",
+        value_name = "PATH"
+    )]
+    pub records_path: Option<PathBuf>,
 }

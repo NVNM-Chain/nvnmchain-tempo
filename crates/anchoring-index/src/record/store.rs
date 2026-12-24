@@ -1,0 +1,571 @@
+//! The contract's tree and what its leaves say, in RocksDB.
+//!
+//! `leaf` holds the leaves in the contract's order and `node` every node over them, so both only
+//! grow; the rest find a leaf by what it anchors. Nothing here is hidden from a read: one that
+//! wants an earlier state leaves out the leaves past that state's count.
+
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::Arc,
+    thread::sleep,
+    time::{Duration, Instant},
+};
+
+use alloy_primitives::{Address, B256, keccak256};
+use rocksdb::{DB, Direction, IteratorMode, Options, WriteBatch};
+
+use super::{
+    leaf::{Content, Leaf},
+    mmr::{hash_leaf, hash_merge, heights},
+};
+use crate::store::{cf, open_db};
+
+/// Bump when a key or value changes shape; an index stamped otherwise is rebuilt.
+const LAYOUT: &str = "anchoring-record-index/2";
+
+const CF_META: &str = "meta";
+/// Leaf index: the [`Leaf`].
+const CF_LEAF: &str = "leaf";
+/// Height, then the place among the nodes that high: the hash.
+const CF_NODE: &str = "node";
+/// Registry, record: the leaf's index.
+const CF_RECORD: &str = "record";
+/// Checksum's hash, registry, record: nothing.
+const CF_SUM: &str = "sum";
+/// Registry, number of the status change: the leaf's index.
+const CF_CHANGE: &str = "change";
+/// Registry, record, version, leaf index of a status change: nothing.
+const CF_STATUS: &str = "status";
+const CFS: [&str; 7] = [
+    CF_META, CF_LEAF, CF_NODE, CF_RECORD, CF_SUM, CF_CHANGE, CF_STATUS,
+];
+
+const KEY_LAYOUT: &[u8] = b"layout";
+const KEY_TIP: &[u8] = b"tip";
+
+/// The longest [`Reader::reach`] waits, where the index is milliseconds behind the head.
+const PATIENCE: Duration = Duration::from_secs(1);
+
+/// Further behind than this many blocks, more than it may index within [`PATIENCE`], the index is
+/// catching up, which no request waits for.
+const NEAR: u64 = 64;
+
+/// The most records under one checksum a request reads. A checksum may be anchored any number of
+/// times, so a request without a bound would cost as long a scan as anyone cares to set up.
+pub(super) const MOST_WITH: usize = 10_000;
+
+/// The writing half, owned by the ExEx alone.
+#[derive(Debug)]
+pub struct Store {
+    db: Arc<DB>,
+}
+
+/// The read half, shared by every request.
+#[derive(Clone, Debug)]
+pub struct Reader {
+    db: Arc<DB>,
+}
+
+fn key<const N: usize>(parts: [u64; N]) -> Vec<u8> {
+    parts.map(u64::to_be_bytes).concat()
+}
+
+fn sum_key(checksum: &str, rest: &[u64]) -> Vec<u8> {
+    let rest = rest.iter().flat_map(|part| part.to_be_bytes());
+    keccak256(checksum).into_iter().chain(rest).collect()
+}
+
+/// The last 8 bytes of a key or value, which every one ends in.
+fn last_u64(bytes: &[u8]) -> eyre::Result<u64> {
+    let last = bytes.last_chunk();
+    let last = last.ok_or_else(|| eyre::eyre!("a row of {} bytes", bytes.len()))?;
+    Ok(u64::from_be_bytes(*last))
+}
+
+impl Store {
+    /// Open the index at `path` of `contract` on `chain_id`, starting over if it was written
+    /// by another layout or for another chain: the receipts hand all of it back.
+    pub(super) fn open(path: &Path, chain_id: u64, contract: Address) -> eyre::Result<Self> {
+        let layout = format!("{LAYOUT}, contract {contract} on chain {chain_id}");
+        let mut db = open_db(path, &CFS)?;
+        let held = db.get_cf(cf(&db, CF_META), KEY_LAYOUT)?;
+        if held.is_some_and(|held| held != layout.as_bytes()) {
+            drop(db);
+            DB::destroy(&Options::default(), path)?;
+            db = open_db(path, &CFS)?;
+        }
+        db.put_cf(cf(&db, CF_META), KEY_LAYOUT, layout)?;
+        Ok(Self { db: Arc::new(db) })
+    }
+
+    pub(super) fn reader(&self) -> Reader {
+        Reader {
+            db: self.db.clone(),
+        }
+    }
+
+    /// Add `leaves`, all there are in `block`, numbering the status changes among them, and move
+    /// the tip to it, in one write.
+    pub(super) fn append(&mut self, block: u64, leaves: Vec<Leaf>) -> eyre::Result<()> {
+        let reader = self.reader();
+        let mut batch = WriteBatch::default();
+        batch.put_cf(cf(&self.db, CF_META), KEY_TIP, key([block]));
+
+        let leaf_count = reader.leaf_count()?;
+        // The live peaks and their heights, the lowest last.
+        let mut peaks = heights(leaf_count)
+            .map(|height| Ok((height, reader.node(height, (leaf_count >> height) - 1)?)))
+            .collect::<eyre::Result<Vec<_>>>()?;
+        let mut changes = HashMap::new();
+        for (index, mut leaf) in (leaf_count..).zip(leaves) {
+            let (registry_id, record_id) = (leaf.registry_id, leaf.record_id);
+            match &mut leaf.content {
+                Content::Record { checksum, .. } => {
+                    let at = key([registry_id, record_id]);
+                    batch.put_cf(cf(&self.db, CF_RECORD), at, key([index]));
+                    let at = sum_key(checksum, &[registry_id, record_id]);
+                    batch.put_cf(cf(&self.db, CF_SUM), at, b"");
+                }
+                Content::Status {
+                    change,
+                    index: version,
+                    ..
+                } => {
+                    *change = match changes.get(&registry_id) {
+                        Some(last) => last + 1,
+                        None => reader.last_change(registry_id)? + 1,
+                    };
+                    changes.insert(registry_id, *change);
+                    let at = key([registry_id, *change]);
+                    batch.put_cf(cf(&self.db, CF_CHANGE), at, key([index]));
+                    let at = key([registry_id, record_id, *version, index]);
+                    batch.put_cf(cf(&self.db, CF_STATUS), at, b"");
+                }
+            }
+            let row = serde_json::to_vec(&leaf)?;
+            batch.put_cf(cf(&self.db, CF_LEAF), key([index]), row);
+
+            let (mut height, mut node) = (0, hash_leaf(leaf.commitment()));
+            loop {
+                let at = key([height.into(), index >> height]);
+                batch.put_cf(cf(&self.db, CF_NODE), at, node);
+                let Some((_, left)) = peaks.pop_if(|(peak, _)| *peak == height) else {
+                    break;
+                };
+                node = hash_merge(left, node);
+                height += 1;
+            }
+            peaks.push((height, node));
+        }
+        Ok(self.db.write(batch)?)
+    }
+
+    /// Take back every leaf past `block`, where the chain was cut.
+    pub(super) fn truncate(&mut self, block: u64) -> eyre::Result<()> {
+        let reader = self.reader();
+        if reader.tip()? <= Some(block) {
+            return Ok(());
+        }
+        let mut batch = WriteBatch::default();
+        batch.put_cf(cf(&self.db, CF_META), KEY_TIP, key([block]));
+        for index in (0..reader.leaf_count()?).rev() {
+            let leaf = reader.leaf(index)?;
+            if leaf.block_number <= block {
+                break;
+            }
+            let (registry_id, record_id) = (leaf.registry_id, leaf.record_id);
+            match leaf.content {
+                Content::Record { checksum, .. } => {
+                    batch.delete_cf(cf(&self.db, CF_RECORD), key([registry_id, record_id]));
+                    let at = sum_key(&checksum, &[registry_id, record_id]);
+                    batch.delete_cf(cf(&self.db, CF_SUM), at);
+                }
+                Content::Status {
+                    change,
+                    index: version,
+                    ..
+                } => {
+                    batch.delete_cf(cf(&self.db, CF_CHANGE), key([registry_id, change]));
+                    let at = key([registry_id, record_id, version, index]);
+                    batch.delete_cf(cf(&self.db, CF_STATUS), at);
+                }
+            }
+            batch.delete_cf(cf(&self.db, CF_LEAF), key([index]));
+            // The leaf, and the nodes it completed.
+            for height in 0..=index.trailing_ones() {
+                let at = key([height.into(), index >> height]);
+                batch.delete_cf(cf(&self.db, CF_NODE), at);
+            }
+        }
+        Ok(self.db.write(batch)?)
+    }
+}
+
+impl Reader {
+    /// The block the index holds every leaf up to; none before the first.
+    pub(super) fn tip(&self) -> eyre::Result<Option<u64>> {
+        self.index_at(CF_META, KEY_TIP)
+    }
+
+    /// Wait for the index to hold `block`, one the node has, unless it is far from it.
+    pub(super) fn reach(&self, block: u64) -> eyre::Result<()> {
+        let started = Instant::now();
+        while started.elapsed() < PATIENCE {
+            match self.tip()? {
+                Some(tip) if tip < block && block - tip <= NEAR => {
+                    sleep(Duration::from_millis(1));
+                }
+                _ => break,
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn leaf_count(&self) -> eyre::Result<u64> {
+        let last = self
+            .db
+            .iterator_cf(cf(&self.db, CF_LEAF), IteratorMode::End)
+            .next()
+            .transpose()?;
+        last.map_or(Ok(0), |(index, _)| Ok(last_u64(&index)? + 1))
+    }
+
+    /// Leaf `index`, one there is.
+    pub(super) fn leaf(&self, index: u64) -> eyre::Result<Leaf> {
+        let row = self.db.get_cf(cf(&self.db, CF_LEAF), key([index]))?;
+        let row = row.ok_or_else(|| eyre::eyre!("no leaf {index} in the index"))?;
+        Ok(serde_json::from_slice(&row)?)
+    }
+
+    /// The node `height` above the leaves that is `place`th from the first, one there is.
+    pub(super) fn node(&self, height: u32, place: u64) -> eyre::Result<B256> {
+        let row = self
+            .db
+            .get_cf(cf(&self.db, CF_NODE), key([height.into(), place]))?;
+        let row = row.ok_or_else(|| eyre::eyre!("no node {place} at height {height}"))?;
+        Ok(B256::try_from(row.as_slice())?)
+    }
+
+    /// The leaf that anchors a record.
+    pub(super) fn record(&self, registry_id: u64, record_id: u64) -> eyre::Result<Option<u64>> {
+        self.index_at(CF_RECORD, &key([registry_id, record_id]))
+    }
+
+    /// The leaf of a registry's status change number `change`.
+    pub(super) fn change(&self, registry_id: u64, change: u64) -> eyre::Result<Option<u64>> {
+        self.index_at(CF_CHANGE, &key([registry_id, change]))
+    }
+
+    /// How many status changes of a registry the index holds.
+    fn last_change(&self, registry_id: u64) -> eyre::Result<u64> {
+        let last = self.last_below(CF_CHANGE, key([registry_id]), u64::MAX)?;
+        Ok(last.unwrap_or_default())
+    }
+
+    /// The last status change of a version among the first `leaf_count` leaves.
+    pub(super) fn last_status(
+        &self,
+        registry_id: u64,
+        record_id: u64,
+        version: u64,
+        leaf_count: u64,
+    ) -> eyre::Result<Option<u64>> {
+        self.last_below(
+            CF_STATUS,
+            key([registry_id, record_id, version]),
+            leaf_count,
+        )
+    }
+
+    /// The newest record of a registry that anchors `checksum`, of those with an id up to `last`.
+    pub(super) fn newest_with(
+        &self,
+        checksum: &str,
+        registry_id: u64,
+        last: u64,
+    ) -> eyre::Result<Option<u64>> {
+        let bound = last.saturating_add(1);
+        self.last_below(CF_SUM, sum_key(checksum, &[registry_id]), bound)
+    }
+
+    /// The registry and id of each record that anchors `checksum`, in order; of `registry_id`'s
+    /// alone if it names one. The first [`MOST_WITH`] of them, or the last if `newest`.
+    pub(super) fn records_with(
+        &self,
+        checksum: &str,
+        registry_id: Option<u64>,
+        newest: bool,
+    ) -> eyre::Result<Vec<(u64, u64)>> {
+        let prefix = sum_key(checksum, registry_id.as_slice());
+        // Past every key of the prefix, which a registry and a record id end at most.
+        let end = [&prefix[..], &[u8::MAX; 16]].concat();
+        let mode = if newest {
+            IteratorMode::From(&end, Direction::Reverse)
+        } else {
+            IteratorMode::From(&prefix, Direction::Forward)
+        };
+        let mut found = Vec::new();
+        for row in self
+            .db
+            .iterator_cf(cf(&self.db, CF_SUM), mode)
+            .take(MOST_WITH)
+        {
+            let (at, _) = row?;
+            if !at.starts_with(&prefix) {
+                break;
+            }
+            let (registry, record_id) = at.split_at(at.len() - 8);
+            found.push((last_u64(registry)?, last_u64(record_id)?));
+        }
+        if newest {
+            found.reverse();
+        }
+        Ok(found)
+    }
+
+    fn index_at(&self, name: &str, key: &[u8]) -> eyre::Result<Option<u64>> {
+        let row = self.db.get_cf(cf(&self.db, name), key)?;
+        row.map(|row| last_u64(&row)).transpose()
+    }
+
+    /// The highest number below `bound` that a key of `prefix` ends in.
+    fn last_below(&self, name: &str, prefix: Vec<u8>, bound: u64) -> eyre::Result<Option<u64>> {
+        let Some(last) = bound.checked_sub(1) else {
+            return Ok(None);
+        };
+        let from = [&prefix[..], &last.to_be_bytes()].concat();
+        let mode = IteratorMode::From(&from, Direction::Reverse);
+        let row = self.db.iterator_cf(cf(&self.db, name), mode).next();
+        match row.transpose()? {
+            Some((at, _)) if at.starts_with(&prefix) => Ok(Some(last_u64(&at)?)),
+            _ => Ok(None),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+
+    /// A record's leaf in `block`.
+    pub(in crate::record) fn record(
+        block: u64,
+        registry_id: u64,
+        record_id: u64,
+        checksum: &str,
+    ) -> Leaf {
+        Leaf {
+            registry_id,
+            record_id,
+            caller: Address::repeat_byte(0xca),
+            timestamp: 1_798_003_896 + block,
+            block_number: block,
+            content: Content::Record {
+                checksum: checksum.to_string(),
+                uri: format!("https://www.courtlistener.com/opinion/{record_id}/"),
+                checksum_algo: "cite-canonical-v1".to_string(),
+                metadata: r#"{"cluster":1}"#.to_string(),
+                status: "Active".to_string(),
+            },
+            // Not the content's: no test here hashes it again.
+            content_hash: keccak256(checksum),
+        }
+    }
+
+    /// A status change's leaf in `block`, not numbered yet.
+    pub(in crate::record) fn status(
+        block: u64,
+        registry_id: u64,
+        record_id: u64,
+        index: u64,
+        status: &str,
+    ) -> Leaf {
+        let content = Content::Status {
+            change: 0,
+            index,
+            status: status.to_string(),
+        };
+        Leaf {
+            content,
+            content_hash: keccak256(status),
+            ..record(block, registry_id, record_id, "")
+        }
+    }
+
+    pub(in crate::record) fn store() -> eyre::Result<(tempfile::TempDir, Store)> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path(), 7872, Address::ZERO)?;
+        Ok((dir, store))
+    }
+
+    /// Every row of the index but its stamp.
+    fn rows(store: &Store) -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
+        CFS.iter()
+            .flat_map(|name| {
+                let rows = store
+                    .db
+                    .iterator_cf(cf(&store.db, name), IteratorMode::Start);
+                rows.map(|row| row.unwrap())
+                    .filter(|(at, _)| &at[..] != KEY_LAYOUT)
+                    .map(|(at, value)| (*name, at.to_vec(), value.to_vec()))
+            })
+            .collect()
+    }
+
+    /// Whatever blocks the leaves come in, the nodes are the tree's over them.
+    #[test]
+    fn nodes_are_the_trees_over_the_leaves() -> eyre::Result<()> {
+        let leaves: Vec<_> = (1..=13).map(|id| record(id / 3, 5, id, "a")).collect();
+        let (_dir, mut store) = store()?;
+        for block in 0..=4 {
+            let of_block = leaves.iter().filter(|leaf| leaf.block_number == block);
+            store.append(block, of_block.cloned().collect())?;
+        }
+
+        let reader = store.reader();
+        assert_eq!((reader.tip()?, reader.leaf_count()?), (Some(4), 13));
+        let hashes: Vec<_> = leaves.iter().map(|l| hash_leaf(l.commitment())).collect();
+        let pair = |i: usize| hash_merge(hashes[i], hashes[i + 1]);
+        let four = |i: usize| hash_merge(pair(i), pair(i + 2));
+        assert_eq!(reader.node(3, 0)?, hash_merge(four(0), four(4)));
+        assert_eq!(reader.node(2, 2)?, four(8));
+        assert_eq!(reader.node(0, 12)?, hashes[12]);
+        assert!(reader.node(1, 6).is_err(), "leaf 13 is not there yet");
+        Ok(())
+    }
+
+    #[test]
+    fn a_cut_leaves_what_the_kept_blocks_wrote() -> eyre::Result<()> {
+        let blocks = [
+            vec![record(1, 5, 1, "a"), record(1, 5, 2, "b")],
+            vec![status(2, 5, 1, 1, "Superseded"), record(2, 6, 1, "a")],
+            vec![
+                status(3, 5, 1, 1, "Revoked"),
+                record(3, 5, 3, "a"),
+                status(3, 6, 1, 1, "Revoked"),
+            ],
+            vec![record(4, 5, 4, "c")],
+        ];
+        let (_dir, mut store) = store()?;
+        let mut after = vec![];
+        for (block, leaves) in (1..).zip(&blocks) {
+            store.append(block, leaves.clone())?;
+            after.push(rows(&store));
+        }
+        for block in [4, 3, 2, 1] {
+            store.truncate(block)?;
+            assert_eq!(rows(&store), after[block as usize - 1], "cut to {block}");
+        }
+        // And the same blocks write the same again.
+        for (block, leaves) in (2..).zip(&blocks[1..]) {
+            store.append(block, leaves.clone())?;
+        }
+        assert_eq!(rows(&store), after[3]);
+        Ok(())
+    }
+
+    #[test]
+    fn status_changes_are_numbered_in_their_registry() -> eyre::Result<()> {
+        let (_dir, mut store) = store()?;
+        store.append(
+            1,
+            vec![
+                status(1, 5, 1, 1, "x"),
+                status(1, 6, 1, 1, "x"),
+                status(1, 5, 2, 1, "x"),
+            ],
+        )?;
+        store.append(2, vec![status(2, 5, 1, 1, "y")])?;
+        let reader = store.reader();
+        for (registry_id, change, leaf) in [(5, 1, 0), (6, 1, 1), (5, 2, 2), (5, 3, 3)] {
+            assert_eq!(reader.change(registry_id, change)?, Some(leaf));
+            let Content::Status { change: held, .. } = reader.leaf(leaf)?.content else {
+                panic!("leaf {leaf} is a status change");
+            };
+            assert_eq!(held, change);
+        }
+        assert_eq!(reader.change(6, 2)?, None);
+
+        // As of each count of leaves.
+        let last = |leaf_count| reader.last_status(5, 1, 1, leaf_count);
+        assert_eq!((last(0)?, last(3)?, last(4)?), (None, Some(0), Some(3)));
+        assert_eq!(reader.last_status(5, 1, 2, 4)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_checksum_names_the_records_that_hold_it() -> eyre::Result<()> {
+        let (_dir, mut store) = store()?;
+        let held = [
+            record(1, 7, 1, "a"),
+            record(1, 5, 2, "a"),
+            record(1, 5, 9, "a"),
+            record(1, 5, 3, "b"),
+        ];
+        store.append(1, held.to_vec())?;
+        let reader = store.reader();
+        for newest in [false, true] {
+            assert_eq!(
+                reader.records_with("a", None, newest)?,
+                [(5, 2), (5, 9), (7, 1)]
+            );
+            assert_eq!(reader.records_with("a", Some(5), newest)?, [(5, 2), (5, 9)]);
+            assert_eq!(reader.records_with("c", None, newest)?, []);
+        }
+        for (last, newest) in [(1, None), (2, Some(2)), (8, Some(2)), (9, Some(9))] {
+            assert_eq!(reader.newest_with("a", 5, last)?, newest);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_checksum_is_read_up_to_a_bound() -> eyre::Result<()> {
+        let (_dir, mut store) = store()?;
+        let many = MOST_WITH as u64 + 1;
+        let leaves = (1..=many).map(|id| record(1, 5, id, "a")).collect();
+        store.append(1, leaves)?;
+        let reader = store.reader();
+        let ids = |newest| {
+            let rows = reader.records_with("a", Some(5), newest);
+            rows.map(|rows| rows.into_iter().map(|(_, id)| id).collect::<Vec<_>>())
+        };
+        assert_eq!(ids(false)?, (1..many).collect::<Vec<_>>());
+        assert_eq!(ids(true)?, (2..=many).collect::<Vec<_>>());
+        Ok(())
+    }
+
+    #[test]
+    fn an_index_of_another_chain_starts_over() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let open = |chain_id| Store::open(dir.path(), chain_id, Address::ZERO);
+        open(7872)?.append(1, vec![record(1, 5, 1, "a")])?;
+        assert_eq!(open(7872)?.reader().leaf_count()?, 1);
+        let other = open(787223)?.reader();
+        assert_eq!((other.tip()?, other.leaf_count()?), (None, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn a_reader_waits_for_a_block_about_to_be_indexed() -> eyre::Result<()> {
+        let (_dir, mut store) = store()?;
+        let reader = store.reader();
+        store.append(1, vec![])?;
+        let indexing = std::thread::spawn(move || {
+            sleep(Duration::from_millis(50));
+            store.append(3, vec![])
+        });
+        reader.reach(3)?;
+        assert_eq!(reader.tip()?, Some(3));
+        indexing.join().unwrap()?;
+
+        // Not for one it holds or is far from, and not for ever.
+        let started = Instant::now();
+        reader.reach(2)?;
+        reader.reach(3 + NEAR + 1)?;
+        assert!(started.elapsed() < PATIENCE);
+        reader.reach(4)?;
+        assert!(started.elapsed() >= PATIENCE);
+        Ok(())
+    }
+}
