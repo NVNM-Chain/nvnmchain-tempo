@@ -3,6 +3,11 @@
 
 use alloy_primitives::{B256, U256, keccak256};
 use serde::{Deserialize, Serialize};
+use tempo_contracts::anchoring::{
+    ANCHORING_LATEST_INDEX_SLOT, ANCHORING_PEAKS_SLOT, ANCHORING_RECORD_COUNT_SLOT,
+    ANCHORING_RECORD_ID_BY_CHECKSUM_SLOT, ANCHORING_RECORDS_SLOT,
+    ANCHORING_REGISTRIES_BY_CHECKSUM_SLOT, ANCHORING_TREE_SLOT,
+};
 
 use super::{
     leaf::{Content, Leaf},
@@ -14,17 +19,6 @@ use crate::{
     rpc::page_limit,
     state::{Words, mapped, string},
 };
-
-/// The contract's slots, from its `layout/anchoring.json`. Builds that stored records wrote 6 to
-/// 9, and the one that keeps the tree leaves them as they were.
-const RECORD_COUNT: U256 = U256::from_limbs([5, 0, 0, 0]);
-const LATEST_INDEX: U256 = U256::from_limbs([6, 0, 0, 0]);
-const RECORDS: U256 = U256::from_limbs([7, 0, 0, 0]);
-const RECORD_ID_BY_CHECKSUM: U256 = U256::from_limbs([8, 0, 0, 0]);
-const REGISTRIES_BY_CHECKSUM: U256 = U256::from_limbs([9, 0, 0, 0]);
-const LEAF_COUNT: U256 = U256::from_limbs([12, 0, 0, 0]);
-/// The peak of height 0; the others follow.
-const PEAKS: U256 = U256::from_limbs([13, 0, 0, 0]);
 
 /// `IAnchoring.Record`, field for field, and what set its status.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,19 +78,25 @@ fn uint(words: &impl Words, slot: U256) -> eyre::Result<u64> {
 /// How many leaves the contract's tree has, and the block of the first; none before the build
 /// that keeps one.
 pub(super) fn tree(words: &impl Words) -> eyre::Result<(u64, u64)> {
-    let [leaf_count, since, ..] = words.word(LEAF_COUNT)?.into_limbs();
+    let [leaf_count, since, ..] = words.word(ANCHORING_TREE_SLOT)?.into_limbs();
     Ok((leaf_count, since))
 }
 
 /// The contract's peaks over `leaf_count` leaves, the highest first.
 pub(super) fn peaks(words: &impl Words, leaf_count: u64) -> eyre::Result<Vec<B256>> {
     heights(leaf_count)
-        .map(|height| Ok(words.word(PEAKS + U256::from(height))?.into()))
+        .map(|height| {
+            Ok(words
+                .word(ANCHORING_PEAKS_SLOT + U256::from(height))?
+                .into())
+        })
         .collect()
 }
 
 pub(super) fn counts(words: &impl Words, registry_id: u64) -> eyre::Result<Counts> {
-    let [records, status_changes, ..] = words.word(mapped(registry_id, RECORD_COUNT))?.into_limbs();
+    let [records, status_changes, ..] = words
+        .word(mapped(registry_id, ANCHORING_RECORD_COUNT_SLOT))?
+        .into_limbs();
     Ok(Counts {
         records,
         status_changes,
@@ -193,7 +193,7 @@ impl<'a, W: Words> View<'a, W> {
         }
         let stored = uint(
             self.words,
-            mapped(record_id, mapped(registry_id, LATEST_INDEX)),
+            mapped(record_id, mapped(registry_id, ANCHORING_LATEST_INDEX_SLOT)),
         )?;
         // One the contract does not store is a leaf, of a single version.
         let latest = stored.max(1);
@@ -230,7 +230,10 @@ impl<'a, W: Words> View<'a, W> {
 
     /// A record out of the contract's storage, as it is there.
     fn stored(&self, registry_id: u64, record_id: u64, index: u64) -> eyre::Result<Record> {
-        let record = mapped(index, mapped(record_id, mapped(registry_id, RECORDS)));
+        let record = mapped(
+            index,
+            mapped(record_id, mapped(registry_id, ANCHORING_RECORDS_SLOT)),
+        );
         let field = |n: u64| string(self.words, record + U256::from(n));
         Ok(Record {
             uri: field(0)?,
@@ -290,7 +293,10 @@ impl<'a, W: Words> View<'a, W> {
     fn stored_with(&self, checksum: &str, registry_id: Option<u64>) -> eyre::Result<u64> {
         match registry_id {
             Some(registry_id) => Ok(self.stored_id(checksum, registry_id)?.min(1)),
-            None => uint(self.words, mapped_str(checksum, REGISTRIES_BY_CHECKSUM)),
+            None => uint(
+                self.words,
+                mapped_str(checksum, ANCHORING_REGISTRIES_BY_CHECKSUM_SLOT),
+            ),
         }
     }
 
@@ -305,7 +311,7 @@ impl<'a, W: Words> View<'a, W> {
         let registry_id = match registry_id {
             Some(registry_id) => registry_id,
             None => {
-                let list = mapped_str(checksum, REGISTRIES_BY_CHECKSUM);
+                let list = mapped_str(checksum, ANCHORING_REGISTRIES_BY_CHECKSUM_SLOT);
                 let ids = U256::from_be_bytes(keccak256(list.to_be_bytes::<32>()).0);
                 // A `uint64[]`: four to a word.
                 let four = self.words.word(ids + U256::from(at / 4))?.into_limbs();
@@ -317,7 +323,7 @@ impl<'a, W: Words> View<'a, W> {
 
     /// The id the contract stores `checksum` under in a registry; 0 for none.
     fn stored_id(&self, checksum: &str, registry_id: u64) -> eyre::Result<u64> {
-        let ids = mapped(registry_id, RECORD_ID_BY_CHECKSUM);
+        let ids = mapped(registry_id, ANCHORING_RECORD_ID_BY_CHECKSUM_SLOT);
         uint(self.words, mapped_str(checksum, ids))
     }
 
@@ -386,20 +392,23 @@ pub(super) mod tests {
 
         /// A record as the builds before the tree store it: `index` past 1 is a new version.
         fn store_record(&mut self, registry_id: u64, record_id: u64, index: u64, checksum: &str) {
-            self.put(mapped(registry_id, RECORD_COUNT), record_id);
-            let latest = mapped(record_id, mapped(registry_id, LATEST_INDEX));
+            self.put(mapped(registry_id, ANCHORING_RECORD_COUNT_SLOT), record_id);
+            let latest = mapped(record_id, mapped(registry_id, ANCHORING_LATEST_INDEX_SLOT));
             self.put(latest, index);
-            let ids = mapped(registry_id, RECORD_ID_BY_CHECKSUM);
+            let ids = mapped(registry_id, ANCHORING_RECORD_ID_BY_CHECKSUM_SLOT);
             self.put(mapped_str(checksum, ids), record_id);
             if index == 1 {
-                let list = mapped_str(checksum, REGISTRIES_BY_CHECKSUM);
+                let list = mapped_str(checksum, ANCHORING_REGISTRIES_BY_CHECKSUM_SLOT);
                 let at = uint(&self.slots, list).unwrap();
                 self.put(list, at + 1);
                 let ids = U256::from_be_bytes(keccak256(list.to_be_bytes::<32>()).0);
                 let four = self.slots.0.entry(ids + U256::from(at / 4)).or_default();
                 *four |= U256::from(registry_id) << (64 * (at % 4));
             }
-            let row = mapped(index, mapped(record_id, mapped(registry_id, RECORDS)));
+            let row = mapped(
+                index,
+                mapped(record_id, mapped(registry_id, ANCHORING_RECORDS_SLOT)),
+            );
             let time = "2025-09-09 00:00:00 +0000 UTC";
             let uri = format!("https://www.courtlistener.com/opinion/{record_id}/");
             let fields = [&uri, checksum, "cite-canonical-v1", "{}", time, "Active"];
@@ -410,7 +419,7 @@ pub(super) mod tests {
 
         /// Adds `leaf` as the contract does: to its counts, its peaks and its events.
         fn anchor(&mut self, leaf: Leaf) {
-            let slot = mapped(leaf.registry_id, RECORD_COUNT);
+            let slot = mapped(leaf.registry_id, ANCHORING_RECORD_COUNT_SLOT);
             let added = match leaf.content {
                 Content::Record { .. } => {
                     let id = counts(&self.slots, leaf.registry_id).unwrap().records + 1;
@@ -425,10 +434,10 @@ pub(super) mod tests {
             self.store.append(hashed(self.block), vec![leaf]).unwrap();
             // The node its append ended at is the only peak it writes.
             let count = tree(&self.slots).unwrap().0 + 1;
-            self.put(LEAF_COUNT, count);
+            self.put(ANCHORING_TREE_SLOT, count);
             let height = count.trailing_zeros();
             let peak = self.store.reader().node(height, (count >> height) - 1);
-            let slot = PEAKS + U256::from(height);
+            let slot = ANCHORING_PEAKS_SLOT + U256::from(height);
             self.slots.0.insert(slot, peak.unwrap().into());
         }
 
@@ -679,7 +688,7 @@ pub(super) mod tests {
         }
 
         // The contract hashed something else.
-        chain.slots.0.insert(PEAKS, U256::from(1));
+        chain.slots.0.insert(ANCHORING_PEAKS_SLOT, U256::from(1));
         let reader = chain.store.reader();
         let view = View::new(&reader, &chain.slots)?;
         assert!(view.proof(0).is_ok(), "under another peak");
@@ -694,7 +703,7 @@ pub(super) mod tests {
     fn a_record_the_index_lacks_is_an_error() {
         let mut chain = Chain::new();
         chain.anchor_record(5, 1, "a");
-        chain.put(mapped(5, RECORD_COUNT), 2);
+        chain.put(mapped(5, ANCHORING_RECORD_COUNT_SLOT), 2);
         for params in [by_id(2), registry(5)] {
             assert_eq!(
                 chain.ask(&params).unwrap_err().to_string(),

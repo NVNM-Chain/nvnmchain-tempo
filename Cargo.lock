@@ -14495,6 +14495,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tempo-contracts",
  "tempo-primitives",
  "test-case",
  "tokio",

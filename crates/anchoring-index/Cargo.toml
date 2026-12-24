@@ -18,6 +18,7 @@ workspace = true
 
 [dependencies]
 # Tempo
+tempo-contracts.workspace = true
 tempo-primitives = { workspace = true, features = ["default"] }
 
 # Reth
