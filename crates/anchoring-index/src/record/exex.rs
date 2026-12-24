@@ -93,7 +93,12 @@ where
             let same = tree(&words)?.0 == count && peaks(&words, count)? == held;
             Ok(same.then_some(BlockNumHash::new(number, hash)))
         };
-        if let Some(last) = last_some(tip.number, best, same)? {
+        // Not where the node replaced the tip during the search: the blocks in its place may
+        // hold the same leaves, and not be the ones the index has them in. The next call cuts
+        // back.
+        if let Some(last) = last_some(tip.number, best, same)?
+            && provider.block_hash(tip.number)? == Some(tip.hash)
+        {
             debug!(
                 target: "tempo::anchoring_index",
                 from = tip.number,
