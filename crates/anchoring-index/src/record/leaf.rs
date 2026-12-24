@@ -19,6 +19,8 @@ sol! {
     );
 
     event UpdateRecordStatus(address indexed caller, uint64 registryId, uint64 recordId, uint64 index, string status);
+
+    event StatusChange(uint64 indexed registryId, uint64 change);
 }
 
 /// `bytes32("record")` and `bytes32("status")`, which start a leaf's encoding.
@@ -102,8 +104,7 @@ impl Leaf {
     }
 }
 
-/// The leaves `logs`, the contract's in one block, tell of. A status change is not numbered yet:
-/// [`super::Store::append`] counts them.
+/// The leaves `logs`, the contract's in one block, tell of.
 pub(super) fn leaves<'a>(
     block_number: u64,
     timestamp: u64,
@@ -112,6 +113,9 @@ pub(super) fn leaves<'a>(
     let mut leaves = Vec::new();
     // `RecordData` names no caller, and follows the `AddRecord` that does.
     let mut added_by = Address::ZERO;
+    // An `UpdateRecordStatus` is a leaf once its `StatusChange` follows: a build that stores
+    // records emits it alone.
+    let mut set = None;
     for log in logs {
         let (registry_id, record_id, caller, content, content_hash) = if let Ok(event) =
             AddRecord::decode_log_data(&log.data)
@@ -133,12 +137,16 @@ pub(super) fn leaves<'a>(
         } else if let Ok(event) = UpdateRecordStatus::decode_log_data(&log.data)
             && let Ok((.., status)) = <(u64, u64, u64, Bytes)>::abi_decode_params(&log.data.data)
         {
+            set = Some((event, keccak256(status)));
+            continue;
+        } else if let Ok(StatusChange { change, .. }) = StatusChange::decode_log_data(&log.data)
+            && let Some((event, hash)) = set.take()
+        {
             let content = Content::Status {
-                change: 0,
+                change,
                 index: event.index,
                 status: event.status,
             };
-            let hash = keccak256(status);
             (
                 event.registryId,
                 event.recordId,
@@ -179,7 +187,20 @@ mod tests {
     #[test]
     fn events_tell_the_leaves_the_contract_hashed() {
         let checksum = "1 C.C.A. 326".to_string();
+        let set = |status: &str| {
+            let status = status.to_string();
+            UpdateRecordStatus {
+                caller: CALLER,
+                registryId: 5,
+                recordId: 2,
+                index: 1,
+                status,
+            }
+            .encode_log_data()
+        };
         let logs = [
+            // As a build that stores records emits it: no leaf.
+            set("Revoked"),
             AddRecord {
                 caller: CALLER,
                 registryId: 5,
@@ -201,24 +222,18 @@ mod tests {
             .encode_log_data(),
             // Another of the contract's events.
             LogData::new_unchecked(vec![B256::repeat_byte(1)], Default::default()),
-            UpdateRecordStatus {
-                caller: CALLER,
+            set("Superseded"),
+            StatusChange {
                 registryId: 5,
-                recordId: 2,
-                index: 1,
-                status: "Superseded".to_string(),
+                change: 7,
             }
             .encode_log_data(),
         ]
         .map(log);
 
-        let mut leaves = leaves(9, 1_798_003_896, logs.iter());
+        let leaves = leaves(9, 1_798_003_896, logs.iter());
         assert_eq!(leaves.len(), 2);
         assert!(leaves.iter().all(|leaf| leaf.block_number == 9));
-        let Content::Status { change, .. } = &mut leaves[1].content else {
-            panic!("the second is the status change");
-        };
-        *change = 7;
         assert_eq!(
             leaves.iter().map(Leaf::commitment).collect::<Vec<_>>(),
             [
@@ -261,7 +276,12 @@ mod tests {
             .encode_log_data(),
         );
 
-        let leaves = leaves(9, 1_798_003_896, [&record, &status].into_iter());
+        let change = StatusChange {
+            registryId: 5,
+            change: 1,
+        };
+        let change = log(change.encode_log_data());
+        let leaves = leaves(9, 1_798_003_896, [&record, &status, &change].into_iter());
         let Content::Record { uri, .. } = &leaves[0].content else {
             panic!("the first is the record");
         };

@@ -452,7 +452,8 @@ pub(super) mod tests {
         }
 
         fn set_status(&mut self, registry_id: u64, record_id: u64, index: u64, text: &str) {
-            self.anchor(status(1, registry_id, record_id, index, text));
+            let change = counts(&self.slots, registry_id).unwrap().status_changes + 1;
+            self.anchor(status(1, registry_id, change, record_id, index, text));
         }
 
         fn ask(&self, params: &RecordsParams) -> eyre::Result<Option<(Vec<Record>, u64)>> {

@@ -80,20 +80,16 @@ where
             .iter()
             .flat_map(|receipt| receipt.logs())
             .filter(|log| log.address == contract);
-        let mut leaves = leaves(number, header.timestamp(), logs);
-        // A build that stores records emits status changes too, which are no leaves: the block
-        // that upgrades it holds them ahead of those that are, and one after a downgrade alone.
+        let leaves = leaves(number, header.timestamp(), logs);
+        // A build whose leaves these events do not tell of is one this cannot index.
         if !leaves.is_empty() {
             let state = provider.history_by_block_number(number)?;
             let (count, _) = tree(&Storage::new(&*state, contract))?;
-            let held = store.reader().leaf_count()?;
-            let earlier = count
-                .checked_sub(held)
-                .and_then(|added| leaves.len().checked_sub(added.try_into().ok()?))
-                .ok_or_else(|| {
-                    eyre::eyre!("block {number}: the contract has {count} leaves, not what its events add up to")
-                })?;
-            leaves.drain(..earlier);
+            let held = reader.leaf_count()?;
+            eyre::ensure!(
+                count.checked_sub(held) == leaves.len().try_into().ok(),
+                "block {number}: the contract has {count} leaves, not what its events add up to"
+            );
         }
         tip = header.num_hash();
         store.append(tip, leaves)?;
@@ -148,7 +144,7 @@ mod tests {
     use super::*;
     use crate::record::{
         Content,
-        leaf::{RecordData, UpdateRecordStatus},
+        leaf::{RecordData, StatusChange, UpdateRecordStatus},
         store::tests::store,
     };
 
@@ -166,6 +162,14 @@ mod tests {
             recordId: 1,
             index: 1,
             status: text.to_string(),
+        })
+    }
+
+    /// What follows a status the build that keeps the tree set: its number in the registry.
+    fn change(change: u64) -> Log {
+        log(&StatusChange {
+            registryId: 5,
+            change,
         })
     }
 
@@ -262,7 +266,7 @@ mod tests {
         catch_up(&provider, &mut store, Address::ZERO)?;
         assert_eq!(held(&store)?, (block(&provider, 4), 0));
 
-        // Status changes from before the upgrade are no leaves.
+        // A status the build before the upgrade set is no leaf.
         add(&provider, 5, Some(vec![status("Superseded")]));
         catch_up(&provider, &mut store, Address::ZERO)?;
         assert_eq!(held(&store)?, (block(&provider, 5), 0));
@@ -284,25 +288,26 @@ mod tests {
         Ok(())
     }
 
-    /// The block that upgrades the contract holds a status change of the build before it, and
-    /// one after a downgrade holds nothing else.
+    /// A status is a leaf where the build that keeps the tree set it: not ahead of the upgrade
+    /// in its block, nor past a downgrade in a leaf's block.
     #[test]
     fn a_leaf_is_what_the_upgraded_build_emits() -> eyre::Result<()> {
-        let upgrade = vec![status("Before"), record(2), elsewhere(), status("After")];
+        let upgrade = vec![
+            status("Before"),
+            record(2),
+            elsewhere(),
+            status("After"),
+            change(1),
+        ];
         let provider = chain(2, 1, [None, Some(upgrade)]);
         let (_dir, mut store) = store()?;
         catch_up(&provider, &mut store, Address::ZERO)?;
         count(&provider, 3, 1);
-        add(&provider, 2, Some(vec![record(3)]));
-        catch_up(&provider, &mut store, Address::ZERO)?;
-        add(&provider, 3, Some(vec![status("Downgraded")]));
+        add(&provider, 2, Some(vec![record(3), status("Downgraded")]));
         catch_up(&provider, &mut store, Address::ZERO)?;
 
+        assert_eq!(held(&store)?, (block(&provider, 2), 3));
         let reader = store.reader();
-        assert_eq!(
-            (reader.tip()?, reader.leaf_count()?),
-            (block(&provider, 3), 3)
-        );
         assert_eq!(reader.leaf(0)?.record_id, 2);
         assert_eq!(reader.leaf(0)?.timestamp, 1_798_003_897);
         assert_eq!(
@@ -313,16 +318,16 @@ mod tests {
                 status: "After".to_string()
             }
         );
-        assert_eq!(reader.leaf(2)?.block_number, 2);
+        assert_eq!(reader.leaf(2)?.record_id, 3);
 
         // A leaf the contract counts and no event tells of.
         count(&provider, 5, 1);
-        add(&provider, 4, Some(vec![record(4)]));
+        add(&provider, 3, Some(vec![record(4)]));
         let error = catch_up(&provider, &mut store, Address::ZERO).unwrap_err();
         assert!(
             error
                 .to_string()
-                .starts_with("block 4: the contract has 5 leaves"),
+                .starts_with("block 3: the contract has 5 leaves"),
             "{error}"
         );
         Ok(())

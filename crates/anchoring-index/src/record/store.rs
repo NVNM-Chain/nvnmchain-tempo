@@ -6,7 +6,6 @@
 //! that state's count.
 
 use std::{
-    collections::HashMap,
     path::Path,
     sync::Arc,
     thread::sleep,
@@ -123,8 +122,7 @@ impl Store {
         }
     }
 
-    /// Add `leaves`, all there are in `block`, numbering the status changes among them, and move
-    /// the tip to it, in one write.
+    /// Add `leaves`, all there are in `block`, and move the tip to it, in one write.
     pub(super) fn append(&mut self, block: BlockNumHash, leaves: Vec<Leaf>) -> eyre::Result<()> {
         let reader = self.reader();
         let mut batch = WriteBatch::default();
@@ -138,10 +136,9 @@ impl Store {
         let mut peaks = heights(leaf_count)
             .map(|height| Ok((height, reader.node(height, (leaf_count >> height) - 1)?)))
             .collect::<eyre::Result<Vec<_>>>()?;
-        let mut changes = HashMap::new();
-        for (index, mut leaf) in (leaf_count..).zip(leaves) {
+        for (index, leaf) in (leaf_count..).zip(leaves) {
             let (registry_id, record_id) = (leaf.registry_id, leaf.record_id);
-            match &mut leaf.content {
+            match &leaf.content {
                 Content::Record { checksum, .. } => {
                     let at = key([registry_id, record_id]);
                     batch.put_cf(cf(&self.db, CF_RECORD), at, key([index]));
@@ -153,11 +150,6 @@ impl Store {
                     index: version,
                     ..
                 } => {
-                    *change = match changes.get(&registry_id) {
-                        Some(last) => last + 1,
-                        None => reader.last_change(registry_id)? + 1,
-                    };
-                    changes.insert(registry_id, *change);
                     let at = key([registry_id, *change]);
                     batch.put_cf(cf(&self.db, CF_CHANGE), at, key([index]));
                     let at = key([registry_id, record_id, *version, index]);
@@ -299,12 +291,6 @@ impl Reader {
         self.index_at(CF_CHANGE, &key([registry_id, change]))
     }
 
-    /// How many status changes of a registry the index holds.
-    fn last_change(&self, registry_id: u64) -> eyre::Result<u64> {
-        let last = self.last_below(CF_CHANGE, key([registry_id]), u64::MAX)?;
-        Ok(last.unwrap_or_default())
-    }
-
     /// The last status change of a version among the first `leaf_count` leaves.
     pub(super) fn last_status(
         &self,
@@ -415,16 +401,17 @@ pub(super) mod tests {
         }
     }
 
-    /// A status change's leaf in `block`, not numbered yet.
+    /// The leaf in `block` of a registry's status change number `change`.
     pub(in crate::record) fn status(
         block: u64,
         registry_id: u64,
+        change: u64,
         record_id: u64,
         index: u64,
         status: &str,
     ) -> Leaf {
         let content = Content::Status {
-            change: 0,
+            change,
             index,
             status: status.to_string(),
         };
@@ -486,11 +473,11 @@ pub(super) mod tests {
     fn a_cut_leaves_what_the_kept_blocks_wrote() -> eyre::Result<()> {
         let blocks = [
             vec![record(1, 5, 1, "a"), record(1, 5, 2, "b")],
-            vec![status(2, 5, 1, 1, "Superseded"), record(2, 6, 1, "a")],
+            vec![status(2, 5, 1, 1, 1, "Superseded"), record(2, 6, 1, "a")],
             vec![
-                status(3, 5, 1, 1, "Revoked"),
+                status(3, 5, 2, 1, 1, "Revoked"),
                 record(3, 5, 3, "a"),
-                status(3, 6, 1, 1, "Revoked"),
+                status(3, 6, 1, 1, 1, "Revoked"),
             ],
             vec![record(4, 5, 4, "c")],
         ];
@@ -536,24 +523,20 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn status_changes_are_numbered_in_their_registry() -> eyre::Result<()> {
+    fn a_status_change_is_found_by_its_number_in_its_registry() -> eyre::Result<()> {
         let (_dir, mut store) = store()?;
         store.append(
             hashed(1),
             vec![
-                status(1, 5, 1, 1, "x"),
-                status(1, 6, 1, 1, "x"),
-                status(1, 5, 2, 1, "x"),
+                status(1, 5, 1, 1, 1, "x"),
+                status(1, 6, 1, 1, 1, "x"),
+                status(1, 5, 2, 2, 1, "x"),
             ],
         )?;
-        store.append(hashed(2), vec![status(2, 5, 1, 1, "y")])?;
+        store.append(hashed(2), vec![status(2, 5, 3, 1, 1, "y")])?;
         let reader = store.reader();
         for (registry_id, change, leaf) in [(5, 1, 0), (6, 1, 1), (5, 2, 2), (5, 3, 3)] {
             assert_eq!(reader.change(registry_id, change)?, Some(leaf));
-            let Content::Status { change: held, .. } = reader.leaf(leaf)?.content else {
-                panic!("leaf {leaf} is a status change");
-            };
-            assert_eq!(held, change);
         }
         assert_eq!(reader.change(6, 2)?, None);
 
