@@ -6,7 +6,10 @@ use alloy_primitives::{Address, Log};
 use futures::StreamExt as _;
 use reth_ethereum::exex::{ExExContext, ExExEvent};
 use reth_node_api::{FullNodeComponents, NodeTypes};
-use reth_storage_api::{BlockNumReader, HeaderProvider, ReceiptProvider, StateProviderFactory};
+use reth_storage_api::{
+    BlockNumReader, HeaderProvider, ReceiptProvider, StateProviderFactory,
+    errors::provider::ProviderError,
+};
 use tempo_primitives::TempoPrimitives;
 use tracing::info;
 
@@ -30,6 +33,14 @@ where
 {
     let best = provider.best_block_number()?;
     let reader = store.reader();
+    // The state after a block, unless the node is syncing, when it gives none, or has replaced
+    // the block: what needs it waits for the next call.
+    let state_of = |hash| match provider.history_by_block_hash(hash) {
+        Err(ProviderError::StateUnavailableDuringSync | ProviderError::BlockHashNotFound(_)) => {
+            Ok(None)
+        }
+        state => state.map(Some),
+    };
     if let Some(tip) = reader.tip()?
         && provider.block_hash(tip.number)? != Some(tip.hash)
     {
@@ -48,8 +59,9 @@ where
         // block up to there holds another, and none is read again. As many leaves would not do:
         // the node may have replaced a kept block since.
         let number = tip.number.min(best);
-        if let Some(hash) = provider.block_hash(number)? {
-            let state = provider.history_by_block_hash(hash)?;
+        if let Some(hash) = provider.block_hash(number)?
+            && let Some(state) = state_of(hash)?
+        {
             let words = Storage::new(&*state, contract);
             let (count, _) = tree(&words)?;
             let peak = |height| reader.node(height, (count >> height) - 1);
@@ -65,21 +77,30 @@ where
         Some(tip) => tip,
         None => {
             // No block before the first leaf has anything to index, and none has while there is
-            // no leaf.
-            let (_, since) = tree(&Storage::new(&*provider.latest()?, contract))?;
+            // no leaf. A node that is syncing, or has unwound below that block, is asked again
+            // on the next call.
+            let state = match provider.latest() {
+                Err(ProviderError::StateUnavailableDuringSync) => return Ok(()),
+                state => state?,
+            };
+            let (_, since) = tree(&Storage::new(&*state, contract))?;
             let number = since.checked_sub(1).unwrap_or(best);
-            let hash = provider
-                .block_hash(number)?
-                .ok_or_else(|| eyre::eyre!("block {number} has no hash"))?;
+            let Some(hash) = provider.block_hash(number)? else {
+                return Ok(());
+            };
             let before = BlockNumHash::new(number, hash);
             store.append(before, vec![])?;
             before
         }
     };
     for number in tip.number + 1..=best {
-        let header = provider
-            .sealed_header(number)?
-            .ok_or_else(|| eyre::eyre!("block {number} has no header"))?;
+        let Some(header) = provider.sealed_header(number)? else {
+            // The node unwound below this block since the head was read: the next call follows.
+            if provider.block_hash(number)?.is_none() {
+                break;
+            }
+            eyre::bail!("block {number} has no header");
+        };
         // The node replaced the tip since it was read: the next call cuts the index back.
         if header.parent_hash() != tip.hash {
             break;
@@ -87,9 +108,8 @@ where
         // Read by its hash, the receipts and the state are this block's whatever the node does
         // meanwhile. If it replaces the block, the next call reads the one in its place.
         let block = header.num_hash();
-        let replaced = || eyre::Ok(provider.block_hash(number)? != Some(block.hash));
         let Some(receipts) = provider.receipts_by_block(block.hash.into())? else {
-            if replaced()? {
+            if provider.block_hash(number)? != Some(block.hash) {
                 break;
             }
             eyre::bail!("block {number} has no receipts: the record index cannot skip pruned ones");
@@ -104,9 +124,8 @@ where
         // A build whose leaves its events do not tell of is one this cannot index: checked
         // wherever the contract emits, as no build adds a leaf without an event.
         if emitted {
-            let state = match provider.history_by_block_hash(block.hash) {
-                Err(_) if replaced()? => break,
-                state => state?,
+            let Some(state) = state_of(block.hash)? else {
+                break;
             };
             let (count, _) = tree(&Storage::new(&*state, contract))?;
             let held = reader.leaf_count()?;
@@ -447,6 +466,27 @@ mod tests {
         catch_up(&now, &mut store, Address::ZERO)?;
         assert_eq!(held(&store)?, (block(&now, 2), 1));
         assert_eq!(store.reader().leaf(0)?.block_number, 1);
+        Ok(())
+    }
+
+    /// As when the node unwinds below the block before the first leaf while the index starts.
+    #[test]
+    fn an_index_starts_once_the_node_has_the_block_before_the_first_leaf() -> eyre::Result<()> {
+        let provider = chain(1, 5, [None, Some(vec![])]);
+        let (_dir, mut store) = store()?;
+        catch_up(&provider, &mut store, Address::ZERO)?;
+        assert_eq!(store.reader().tip()?, None);
+        Ok(())
+    }
+
+    /// As when the node unwinds below a block after the head was read.
+    #[test]
+    fn a_block_the_node_unwound_is_not_missed() -> eyre::Result<()> {
+        let provider = chain(1, 2, [None, Some(vec![])]);
+        add(&provider, 3, Some(vec![]));
+        let (_dir, mut store) = store()?;
+        catch_up(&provider, &mut store, Address::ZERO)?;
+        assert_eq!(held(&store)?, (block(&provider, 1), 0));
         Ok(())
     }
 
