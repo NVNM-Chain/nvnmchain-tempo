@@ -148,7 +148,11 @@ impl<'a, W: Words> View<'a, W> {
             }
             (registry_id, Some(checksum), None) => {
                 let stored = self.stored_with(checksum, registry_id)?;
-                let since = self.anchored_with(checksum, registry_id, params.reverse)?;
+                // A record past its registry's count is of a later block.
+                let last_of = |registry_id| Ok(counts(self.words, registry_id)?.records);
+                let since =
+                    self.reader
+                        .records_with(checksum, registry_id, params.reverse, last_of)?;
                 let total = stored + since.len() as u64;
                 let records = page(total)
                     .map(|position| {
@@ -307,31 +311,6 @@ impl<'a, W: Words> View<'a, W> {
     fn stored_id(&self, checksum: &str, registry_id: u64) -> eyre::Result<u64> {
         let ids = mapped(registry_id, RECORD_ID_BY_CHECKSUM);
         uint(self.words, mapped_str(checksum, ids))
-    }
-
-    /// The registry and id of each record anchored under `checksum` since the contract stopped
-    /// storing them, as far as [`Reader::records_with`] reads.
-    fn anchored_with(
-        &self,
-        checksum: &str,
-        registry_id: Option<u64>,
-        newest: bool,
-    ) -> eyre::Result<Vec<(u64, u64)>> {
-        let mut found = Vec::new();
-        // The registry the rows are at and its count, past which a record is of a later block.
-        let mut at = None;
-        let rows = self.reader.records_with(checksum, registry_id, newest)?;
-        for (registry_id, record_id) in rows {
-            let count = match at {
-                Some((registry, count)) if registry == registry_id => count,
-                _ => counts(self.words, registry_id)?.records,
-            };
-            at = Some((registry_id, count));
-            if record_id <= count {
-                found.push((registry_id, record_id));
-            }
-        }
-        Ok(found)
     }
 
     /// The proof of leaf `index`, held to the contract's peaks; none if the state has no such
@@ -663,10 +642,10 @@ pub(super) mod tests {
 
         chain.slots = earlier;
         assert_eq!(chain.ids(&registry(5)).0, [(5, 1, 1), (5, 2, 1)]);
-        assert_eq!(
-            chain.ids(&with_checksum("a", RecordsParams::default())),
-            (vec![(5, 1, 1)], 1)
-        );
+        for reverse in [false, true] {
+            let all = paged(0, 50, reverse, with_checksum("a", RecordsParams::default()));
+            assert_eq!(chain.ids(&all), (vec![(5, 1, 1)], 1));
+        }
         assert!(chain.one(1, None).is_latest);
         assert_eq!(chain.one(2, None).status_change, None);
         let view = View::new(&reader, &chain.slots)?;

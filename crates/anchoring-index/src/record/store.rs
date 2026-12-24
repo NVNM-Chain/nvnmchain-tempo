@@ -318,33 +318,51 @@ impl Reader {
     }
 
     /// The registry and id of each record that anchors `checksum`, in order; of `registry_id`'s
-    /// alone if it names one. The first [`MOST_WITH`] of them, or the last if `newest`.
+    /// alone if it names one, and of any registry only up to the record `last_of` gives for it.
+    /// Those in the first [`MOST_WITH`] rows it reads, or the last if `newest`.
     pub(super) fn records_with(
         &self,
         checksum: &str,
         registry_id: Option<u64>,
         newest: bool,
+        mut last_of: impl FnMut(u64) -> eyre::Result<u64>,
     ) -> eyre::Result<Vec<(u64, u64)>> {
         let prefix = sum_key(checksum, registry_id.as_slice());
         // Past every key of the prefix, which a registry and a record id end at most.
         let end = [&prefix[..], &[u8::MAX; 16]].concat();
-        let mode = if newest {
-            IteratorMode::From(&end, Direction::Reverse)
+        let (from, direction) = if newest {
+            (&end, Direction::Reverse)
         } else {
-            IteratorMode::From(&prefix, Direction::Forward)
+            (&prefix, Direction::Forward)
         };
+        let mode = IteratorMode::From(from, direction);
+        let mut rows = self.db.iterator_cf(cf(&self.db, CF_SUM), mode);
         let mut found = Vec::new();
-        for row in self
-            .db
-            .iterator_cf(cf(&self.db, CF_SUM), mode)
-            .take(MOST_WITH)
-        {
-            let (at, _) = row?;
-            if !at.starts_with(&prefix) {
+        // The registry the rows are at and its last record.
+        let mut at = None;
+        for _ in 0..MOST_WITH {
+            let Some((key, _)) = rows.next().transpose()? else {
+                break;
+            };
+            if !key.starts_with(&prefix) {
                 break;
             }
-            let (registry, record_id) = at.split_at(at.len() - 8);
-            found.push((last_u64(registry)?, last_u64(record_id)?));
+            let (registry, record_id) = key.split_at(key.len() - 8);
+            let (registry, record_id) = (last_u64(registry)?, last_u64(record_id)?);
+            let last = match at {
+                Some((held, last)) if held == registry => last,
+                _ => last_of(registry)?,
+            };
+            at = Some((registry, last));
+            if record_id <= last {
+                found.push((registry, record_id));
+                continue;
+            }
+            // The registry's other rows this way are past it too: on to its last record, or
+            // to the next registry.
+            let next = if newest { last } else { u64::MAX };
+            let next = sum_key(checksum, &[registry, next]);
+            rows.set_mode(IteratorMode::From(&next, direction));
         }
         if newest {
             found.reverse();
@@ -559,12 +577,17 @@ pub(super) mod tests {
         store.append(hashed(1), held.to_vec())?;
         let reader = store.reader();
         for newest in [false, true] {
-            assert_eq!(
-                reader.records_with("a", None, newest)?,
-                [(5, 2), (5, 9), (7, 1)]
-            );
-            assert_eq!(reader.records_with("a", Some(5), newest)?, [(5, 2), (5, 9)]);
-            assert_eq!(reader.records_with("c", None, newest)?, []);
+            // As of a block where registry 5 ends at record `five` and 7 at `seven`.
+            let held = |registry_id, five, seven| {
+                let last_of = |registry| Ok(if registry == 5 { five } else { seven });
+                reader.records_with("a", registry_id, newest, last_of)
+            };
+            assert_eq!(held(None, 9, 1)?, [(5, 2), (5, 9), (7, 1)]);
+            assert_eq!(held(Some(5), 9, 1)?, [(5, 2), (5, 9)]);
+            assert_eq!(held(None, 2, 1)?, [(5, 2), (7, 1)]);
+            assert_eq!(held(None, 1, 1)?, [(7, 1)]);
+            assert_eq!(held(None, 8, 0)?, [(5, 2)]);
+            assert_eq!(reader.records_with("c", None, newest, |_| Ok(1))?, []);
         }
         for (last, newest) in [(1, None), (2, Some(2)), (8, Some(2)), (9, Some(9))] {
             assert_eq!(reader.newest_with("a", 5, last)?, newest);
@@ -579,12 +602,14 @@ pub(super) mod tests {
         let leaves = (1..=many).map(|id| record(1, 5, id, "a")).collect();
         store.append(hashed(1), leaves)?;
         let reader = store.reader();
-        let ids = |newest| {
-            let rows = reader.records_with("a", Some(5), newest);
+        let ids = |newest, last| {
+            let rows = reader.records_with("a", Some(5), newest, |_| Ok(last));
             rows.map(|rows| rows.into_iter().map(|(_, id)| id).collect::<Vec<_>>())
         };
-        assert_eq!(ids(false)?, (1..many).collect::<Vec<_>>());
-        assert_eq!(ids(true)?, (2..=many).collect::<Vec<_>>());
+        assert_eq!(ids(false, many)?, (1..many).collect::<Vec<_>>());
+        assert_eq!(ids(true, many)?, (2..=many).collect::<Vec<_>>());
+        // Of an earlier block, the newest rows are all later ones.
+        assert_eq!(ids(true, 1)?, [1]);
         Ok(())
     }
 
