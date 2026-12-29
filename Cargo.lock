@@ -14490,6 +14490,7 @@ dependencies = [
  "serde",
  "tempfile",
  "tempo-primitives",
+ "test-case",
  "tokio",
  "tracing",
 ]

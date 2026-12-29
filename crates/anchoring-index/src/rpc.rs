@@ -17,6 +17,9 @@ use crate::{
 /// `defaultPageLimit` and `maxPageLimit`, as the module's query server had them.
 const DEFAULT_LIMIT: u64 = 50;
 const MAX_LIMIT: u64 = 200;
+/// The deepest `offset` served. A search collects every match up to the offset before it
+/// slices out the page, so a deeper page goes by `key`, which seeks straight to it.
+const MAX_OFFSET: u64 = 10 * MAX_LIMIT;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -29,7 +32,7 @@ pub struct SearchParams {
     /// A `nextKey`, to page on from in place of `offset`.
     #[serde(default)]
     pub key: Option<Bytes>,
-    /// Matches to skip; matches come by id.
+    /// Matches to skip; matches come by id. At most 2000: page deeper with `key`.
     #[serde(default)]
     pub offset: u64,
     /// 50 by default, 200 at most.
@@ -98,6 +101,11 @@ impl<Provider: StateProviderFactory> AnchoringRpc<Provider> {
                 "invalid request, either offset or key is expected, got both",
             ));
         }
+        if params.offset > MAX_OFFSET {
+            return Err(invalid_params_rpc_err(format!(
+                "offset above {MAX_OFFSET}, page on with key"
+            )));
+        }
         let key = params
             .key
             .map(|key| <[u8; 8]>::try_from(key.as_ref()).map(u64::from_be_bytes))
@@ -107,10 +115,10 @@ impl<Provider: StateProviderFactory> AnchoringRpc<Provider> {
             0 => DEFAULT_LIMIT,
             limit => limit.min(MAX_LIMIT),
         } as usize;
-        let offset = usize::try_from(params.offset).unwrap_or(usize::MAX);
+        let offset = params.offset as usize;
 
         // The page and the match after it, which is the next key.
-        let want = offset.saturating_add(limit + 1);
+        let want = offset + limit + 1;
         let mut ids = self
             .index
             .search(params.mode, &params.name, key.unwrap_or(0), want)
@@ -182,4 +190,42 @@ where
 
 fn internal(error: impl std::fmt::Display) -> jsonrpsee::types::ErrorObjectOwned {
     internal_rpc_err(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use reth_storage_api::noop::NoopProvider;
+    use test_case::test_case;
+
+    use crate::store::Store;
+
+    fn search(offset: u64) -> RpcResult<SearchResponse> {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("index")).unwrap();
+        AnchoringRpc::new(NoopProvider::default(), store.reader(), Address::ZERO).search(
+            SearchParams {
+                name: "fund".to_string(),
+                mode: Mode::Contains,
+                offset,
+                ..Default::default()
+            },
+        )
+    }
+
+    #[test_case(MAX_OFFSET + 1)]
+    #[test_case(u64::MAX)]
+    fn an_offset_past_the_bound_is_refused(offset: u64) {
+        let error = search(offset).unwrap_err();
+        assert_eq!(error.code(), jsonrpsee::types::error::INVALID_PARAMS_CODE);
+        assert_eq!(error.message(), "offset above 2000, page on with key");
+    }
+
+    #[test]
+    fn an_offset_at_the_bound_is_served() {
+        let page = search(MAX_OFFSET).unwrap();
+        assert!(page.registries.is_empty());
+        assert_eq!(page.next_key, None);
+    }
 }
