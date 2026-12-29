@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     state::{self, Registry, Storage},
-    store::{Mode, Reader},
+    store::{Mode, Reader, TRIGRAM},
 };
 
 /// `defaultPageLimit` and `maxPageLimit`, as the module's query server had them.
@@ -24,7 +24,7 @@ const MAX_OFFSET: u64 = 10 * MAX_LIMIT;
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchParams {
-    /// Matched case-insensitively in every mode.
+    /// Matched case-insensitively in every mode. `contains` takes at least 3 characters.
     pub name: String,
     /// `exact` (the default), `prefix`, `suffix` or `contains`.
     #[serde(default)]
@@ -95,6 +95,12 @@ impl<Provider: StateProviderFactory> AnchoringRpc<Provider> {
     fn search(&self, params: SearchParams) -> RpcResult<SearchResponse> {
         if params.name.is_empty() {
             return Err(invalid_params_rpc_err("name must be provided"));
+        }
+        // Counted as the store counts them, after lowercasing.
+        if params.mode == Mode::Contains && params.name.to_lowercase().chars().count() < TRIGRAM {
+            return Err(invalid_params_rpc_err(format!(
+                "contains needs at least {TRIGRAM} characters"
+            )));
         }
         if params.key.is_some() && params.offset != 0 {
             return Err(invalid_params_rpc_err(
@@ -201,12 +207,12 @@ mod tests {
 
     use crate::store::Store;
 
-    fn search(offset: u64) -> RpcResult<SearchResponse> {
+    fn search(name: &str, offset: u64) -> RpcResult<SearchResponse> {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("index")).unwrap();
         AnchoringRpc::new(NoopProvider::default(), store.reader(), Address::ZERO).search(
             SearchParams {
-                name: "fund".to_string(),
+                name: name.to_string(),
                 mode: Mode::Contains,
                 offset,
                 ..Default::default()
@@ -217,15 +223,30 @@ mod tests {
     #[test_case(MAX_OFFSET + 1)]
     #[test_case(u64::MAX)]
     fn an_offset_past_the_bound_is_refused(offset: u64) {
-        let error = search(offset).unwrap_err();
+        let error = search("fund", offset).unwrap_err();
         assert_eq!(error.code(), jsonrpsee::types::error::INVALID_PARAMS_CODE);
         assert_eq!(error.message(), "offset above 2000, page on with key");
     }
 
     #[test]
     fn an_offset_at_the_bound_is_served() {
-        let page = search(MAX_OFFSET).unwrap();
+        let page = search("fund", MAX_OFFSET).unwrap();
         assert!(page.registries.is_empty());
         assert_eq!(page.next_key, None);
+    }
+
+    // Two characters but four bytes: the bound counts characters.
+    #[test_case("al")]
+    #[test_case("éé")]
+    fn a_contains_name_shorter_than_a_trigram_is_refused(name: &str) {
+        let error = search(name, 0).unwrap_err();
+        assert_eq!(error.code(), jsonrpsee::types::error::INVALID_PARAMS_CODE);
+        assert_eq!(error.message(), "contains needs at least 3 characters");
+    }
+
+    #[test]
+    fn a_contains_name_of_a_trigram_is_served() {
+        let page = search("alp", 0).unwrap();
+        assert!(page.registries.is_empty());
     }
 }
