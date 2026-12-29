@@ -17,14 +17,15 @@ use crate::{
 /// `defaultPageLimit` and `maxPageLimit`, as the module's query server had them.
 const DEFAULT_LIMIT: u64 = 50;
 const MAX_LIMIT: u64 = 200;
-/// The deepest `offset` served. A search collects every match up to the offset before it
-/// slices out the page, so a deeper page goes by `key`, which seeks straight to it.
+/// The deepest `offset` served: `contains` reads every match up to it, and `key` seeks past them.
 const MAX_OFFSET: u64 = 10 * MAX_LIMIT;
+/// The contract's `MAX_NAME`, in bytes: no registry name has more characters than this.
+const MAX_NAME: usize = 128;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchParams {
-    /// Matched case-insensitively in every mode. `contains` takes at least 3 characters.
+    /// Matched case-insensitively in every mode. 128 characters at most, 3 at least for `contains`.
     pub name: String,
     /// `exact` (the default), `prefix`, `suffix` or `contains`.
     #[serde(default)]
@@ -97,7 +98,13 @@ impl<Provider: StateProviderFactory> AnchoringRpc<Provider> {
             return Err(invalid_params_rpc_err("name must be provided"));
         }
         // Counted as the store counts them, after lowercasing.
-        if params.mode == Mode::Contains && params.name.to_lowercase().chars().count() < TRIGRAM {
+        let chars = params.name.to_lowercase().chars().count();
+        if chars > MAX_NAME {
+            return Err(invalid_params_rpc_err(format!(
+                "name longer than {MAX_NAME} characters"
+            )));
+        }
+        if params.mode == Mode::Contains && chars < TRIGRAM {
             return Err(invalid_params_rpc_err(format!(
                 "contains needs at least {TRIGRAM} characters"
             )));
@@ -235,18 +242,20 @@ mod tests {
         assert_eq!(page.next_key, None);
     }
 
-    // Two characters but four bytes: the bound counts characters.
-    #[test_case("al")]
-    #[test_case("éé")]
-    fn a_contains_name_shorter_than_a_trigram_is_refused(name: &str) {
+    // Two characters but four bytes: the bounds count characters.
+    #[test_case("al" => "contains needs at least 3 characters")]
+    #[test_case("éé" => "contains needs at least 3 characters")]
+    #[test_case(&"a".repeat(MAX_NAME + 1) => "name longer than 128 characters")]
+    fn a_name_past_a_bound_is_refused(name: &str) -> String {
         let error = search(name, 0).unwrap_err();
         assert_eq!(error.code(), jsonrpsee::types::error::INVALID_PARAMS_CODE);
-        assert_eq!(error.message(), "contains needs at least 3 characters");
+        error.message().to_string()
     }
 
-    #[test]
-    fn a_contains_name_of_a_trigram_is_served() {
-        let page = search("alp", 0).unwrap();
+    #[test_case("alp")]
+    #[test_case(&"a".repeat(MAX_NAME))]
+    fn a_name_at_a_bound_is_served(name: &str) {
+        let page = search(name, 0).unwrap();
         assert!(page.registries.is_empty());
     }
 }
