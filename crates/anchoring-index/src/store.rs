@@ -34,6 +34,9 @@ const KEY_TIP: &[u8] = b"tip";
 /// Between a name and its id, so a name that starts another is not a prefix of its keys.
 const SEPARATOR: u8 = 0;
 
+/// The characters in a posting, and so the shortest query `contains` answers.
+pub(crate) const TRIGRAM: usize = 3;
+
 /// How a name is compared. Every mode is case-insensitive.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
@@ -255,7 +258,8 @@ impl Reader {
         )))
     }
 
-    /// Up to `want` ids matching `name` under `mode`, in id order from the id `from`.
+    /// Up to `want` ids matching `name` under `mode`, in id order from the id `from`. A
+    /// `contains` query shorter than a [`TRIGRAM`] is an error.
     pub fn search(&self, mode: Mode, name: &str, from: u64, want: usize) -> eyre::Result<Vec<u64>> {
         let lower = name.to_lowercase();
         let (family, seek) = match mode {
@@ -283,14 +287,16 @@ impl Reader {
         Ok(ids)
     }
 
-    /// Through the postings when the query has a trigram to seek; a shorter one reads the
-    /// names, which the chain's own index refused to do.
+    /// Through the postings. Only reading every name could answer a query shorter than a
+    /// trigram, so it is refused, as the chain's own index refused it.
     fn contains(&self, lower: &str, from: u64, want: usize) -> eyre::Result<Vec<u64>> {
         let probes = probes(lower);
-        match probes.is_empty() {
-            true => self.scan(lower, from, want),
-            false => self.postings(&probes, lower, from, want),
-        }
+        // With no probe to seek, the postings would count through ids without end.
+        eyre::ensure!(
+            !probes.is_empty(),
+            "contains needs at least {TRIGRAM} characters"
+        );
+        self.postings(&probes, lower, from, want)
     }
 
     /// The ids every probe is posted under, in id order. A trigram says a name holds three
@@ -328,25 +334,6 @@ impl Reader {
         };
         Ok(String::from_utf8_lossy(&name).contains(lower))
     }
-
-    /// The names from `from` on, in id order.
-    fn scan(&self, lower: &str, from: u64, want: usize) -> eyre::Result<Vec<u64>> {
-        let mut ids = Vec::new();
-        let start = from.to_be_bytes();
-        for row in self.db.iterator_cf(
-            cf(&self.db, CF_ID),
-            IteratorMode::From(&start, Direction::Forward),
-        ) {
-            if ids.len() >= want {
-                break;
-            }
-            let (key, name) = row?;
-            if String::from_utf8_lossy(&name).contains(lower) {
-                ids.push(id_of(&key)?);
-            }
-        }
-        Ok(ids)
-    }
 }
 
 fn cf<'a>(db: &'a DB, name: &str) -> &'a ColumnFamily {
@@ -371,7 +358,7 @@ fn keys(lower: &str, id: u64) -> Vec<(&'static str, Vec<u8>)> {
 fn trigrams(lower: &str) -> Vec<String> {
     let chars: Vec<char> = lower.chars().collect();
     let mut grams: Vec<String> = Vec::new();
-    for window in chars.windows(3) {
+    for window in chars.windows(TRIGRAM) {
         let gram: String = window.iter().collect();
         if !grams.contains(&gram) {
             grams.push(gram);
@@ -485,6 +472,8 @@ fn id_of(key: &[u8]) -> eyre::Result<u64> {
 mod tests {
     use super::*;
 
+    use test_case::test_case;
+
     fn store(names: &[&str]) -> (tempfile::TempDir, Store) {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(dir.path().join("index")).unwrap();
@@ -522,7 +511,7 @@ mod tests {
         assert!(found(&reader, Mode::Exact, "fund").is_empty());
     }
 
-    /// Through the postings, a scan and the seek families alike.
+    /// Through the postings and the seek families alike.
     #[test]
     fn a_search_starts_at_an_id_and_stops_once_it_has_enough() {
         let (_dir, store) = store(&NAMES);
@@ -530,7 +519,6 @@ mod tests {
 
         let search = |mode, name, from, want| reader.search(mode, name, from, want).unwrap();
         assert_eq!(search(Mode::Contains, "alpha", 2, 2), vec![2, 3]);
-        assert_eq!(search(Mode::Contains, "al", 2, 2), vec![2, 3]);
         assert_eq!(search(Mode::Prefix, "alpha", 3, 5), vec![3]);
         assert_eq!(search(Mode::Suffix, "fund", 0, 2), vec![2, 4]);
         assert!(search(Mode::Contains, "alpha", 6, 5).is_empty());
@@ -635,14 +623,15 @@ mod tests {
         assert_eq!(found(&store.reader(), Mode::Contains, name), vec![1]);
     }
 
-    /// The chain's own index refused these; here they fall back to reading the names.
-    #[test]
-    fn a_query_shorter_than_a_trigram_is_still_answered() {
+    #[test_case("a")]
+    #[test_case("al")]
+    fn a_contains_query_shorter_than_a_trigram_is_refused(name: &str) {
         let (_dir, store) = store(&NAMES);
-        let reader = store.reader();
-        assert!(probes("al").is_empty());
-        assert_eq!(found(&reader, Mode::Contains, "al"), vec![1, 2, 3, 5]);
-        assert_eq!(found(&reader, Mode::Contains, "a"), vec![1, 2, 3, 4, 5]);
+        let error = store
+            .reader()
+            .search(Mode::Contains, name, 0, 50)
+            .unwrap_err();
+        assert_eq!(error.to_string(), "contains needs at least 3 characters");
     }
 
     #[test]

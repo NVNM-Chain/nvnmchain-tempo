@@ -11,17 +11,21 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     state::{self, Registry, Storage},
-    store::{Mode, Reader},
+    store::{Mode, Reader, TRIGRAM},
 };
 
 /// `defaultPageLimit` and `maxPageLimit`, as the module's query server had them.
 const DEFAULT_LIMIT: u64 = 50;
 const MAX_LIMIT: u64 = 200;
+/// The deepest `offset` served: `contains` reads every match up to it, and `key` seeks past them.
+const MAX_OFFSET: u64 = 10 * MAX_LIMIT;
+/// The contract's `MAX_NAME`, in bytes: no registry name has more characters than this.
+const MAX_NAME: usize = 128;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchParams {
-    /// Matched case-insensitively in every mode.
+    /// Matched case-insensitively in every mode. 128 characters at most, 3 at least for `contains`.
     pub name: String,
     /// `exact` (the default), `prefix`, `suffix` or `contains`.
     #[serde(default)]
@@ -29,7 +33,7 @@ pub struct SearchParams {
     /// A `nextKey`, to page on from in place of `offset`.
     #[serde(default)]
     pub key: Option<Bytes>,
-    /// Matches to skip; matches come by id.
+    /// Matches to skip; matches come by id. At most 2000: page deeper with `key`.
     #[serde(default)]
     pub offset: u64,
     /// 50 by default, 200 at most.
@@ -93,10 +97,27 @@ impl<Provider: StateProviderFactory> AnchoringRpc<Provider> {
         if params.name.is_empty() {
             return Err(invalid_params_rpc_err("name must be provided"));
         }
+        // Counted as the store counts them, after lowercasing.
+        let chars = params.name.to_lowercase().chars().count();
+        if chars > MAX_NAME {
+            return Err(invalid_params_rpc_err(format!(
+                "name longer than {MAX_NAME} characters"
+            )));
+        }
+        if params.mode == Mode::Contains && chars < TRIGRAM {
+            return Err(invalid_params_rpc_err(format!(
+                "contains needs at least {TRIGRAM} characters"
+            )));
+        }
         if params.key.is_some() && params.offset != 0 {
             return Err(invalid_params_rpc_err(
                 "invalid request, either offset or key is expected, got both",
             ));
+        }
+        if params.offset > MAX_OFFSET {
+            return Err(invalid_params_rpc_err(format!(
+                "offset above {MAX_OFFSET}, page on with key"
+            )));
         }
         let key = params
             .key
@@ -107,10 +128,10 @@ impl<Provider: StateProviderFactory> AnchoringRpc<Provider> {
             0 => DEFAULT_LIMIT,
             limit => limit.min(MAX_LIMIT),
         } as usize;
-        let offset = usize::try_from(params.offset).unwrap_or(usize::MAX);
+        let offset = params.offset as usize;
 
         // The page and the match after it, which is the next key.
-        let want = offset.saturating_add(limit + 1);
+        let want = offset + limit + 1;
         let mut ids = self
             .index
             .search(params.mode, &params.name, key.unwrap_or(0), want)
@@ -182,4 +203,59 @@ where
 
 fn internal(error: impl std::fmt::Display) -> jsonrpsee::types::ErrorObjectOwned {
     internal_rpc_err(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use reth_storage_api::noop::NoopProvider;
+    use test_case::test_case;
+
+    use crate::store::Store;
+
+    fn search(name: &str, offset: u64) -> RpcResult<SearchResponse> {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("index")).unwrap();
+        AnchoringRpc::new(NoopProvider::default(), store.reader(), Address::ZERO).search(
+            SearchParams {
+                name: name.to_string(),
+                mode: Mode::Contains,
+                offset,
+                ..Default::default()
+            },
+        )
+    }
+
+    #[test_case(MAX_OFFSET + 1)]
+    #[test_case(u64::MAX)]
+    fn an_offset_past_the_bound_is_refused(offset: u64) {
+        let error = search("fund", offset).unwrap_err();
+        assert_eq!(error.code(), jsonrpsee::types::error::INVALID_PARAMS_CODE);
+        assert_eq!(error.message(), "offset above 2000, page on with key");
+    }
+
+    #[test]
+    fn an_offset_at_the_bound_is_served() {
+        let page = search("fund", MAX_OFFSET).unwrap();
+        assert!(page.registries.is_empty());
+        assert_eq!(page.next_key, None);
+    }
+
+    // Two characters but four bytes: the bounds count characters.
+    #[test_case("al" => "contains needs at least 3 characters")]
+    #[test_case("éé" => "contains needs at least 3 characters")]
+    #[test_case(&"a".repeat(MAX_NAME + 1) => "name longer than 128 characters")]
+    fn a_name_past_a_bound_is_refused(name: &str) -> String {
+        let error = search(name, 0).unwrap_err();
+        assert_eq!(error.code(), jsonrpsee::types::error::INVALID_PARAMS_CODE);
+        error.message().to_string()
+    }
+
+    #[test_case("alp")]
+    #[test_case(&"a".repeat(MAX_NAME))]
+    fn a_name_at_a_bound_is_served(name: &str) {
+        let page = search(name, 0).unwrap();
+        assert!(page.registries.is_empty());
+    }
 }

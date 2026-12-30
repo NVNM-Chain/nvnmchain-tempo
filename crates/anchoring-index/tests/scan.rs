@@ -50,8 +50,8 @@ fn best(mut run: impl FnMut() -> usize) -> (Duration, usize) {
 #[ignore = "measurement"]
 fn every_mode_over_a_growing_corpus() {
     println!(
-        "\n{:>9}  {:>8}  {:>7}  {:>9}  {:>9}  {:>9}  {:>9}  {:>9}  {:>9}",
-        "names", "build", "disk", "exact", "prefix", "common", "rare", "woven", "≤2 chars"
+        "\n{:>9}  {:>8}  {:>7}  {:>9}  {:>9}  {:>9}  {:>9}  {:>9}",
+        "names", "build", "disk", "exact", "prefix", "common", "rare", "woven"
     );
     for count in [2_182u64, 50_000, 250_000, 1_000_000] {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -82,12 +82,9 @@ fn every_mode_over_a_growing_corpus() {
         // Held by none, though every trigram of it is held by many: what the probe count is for.
         let (woven, hits) = time(Mode::Contains, "oytermctca");
         assert_eq!(hits, 0);
-        // Shorter than a trigram, which reads the names.
-        let (short, hits) = time(Mode::Contains, "zz");
-        assert_eq!(hits, 0);
 
         println!(
-            "{count:>9}  {build:>8.2?}  {:>4} MB  {exact:>9.3?}  {prefix:>9.3?}  {common:>9.3?}  {rare:>9.3?}  {woven:>9.3?}  {short:>9.3?}",
+            "{count:>9}  {build:>8.2?}  {:>4} MB  {exact:>9.3?}  {prefix:>9.3?}  {common:>9.3?}  {rare:>9.3?}  {woven:>9.3?}",
             dir_bytes(&path) / 1_000_000,
         );
     }
