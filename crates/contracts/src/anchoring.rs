@@ -18,6 +18,29 @@ pub const T11_ANCHORING_RUNTIME_HASH: B256 =
 /// `_owner` in `layout/anchoring.json`.
 pub const ANCHORING_OWNER_SLOT: U256 = U256::from_limbs([11, 0, 0, 0]);
 
+/// `_recordCount` there: a registry's newest record id, above it the number of its status changes
+/// since it left stored mode, and above that its mode.
+pub const ANCHORING_RECORD_COUNT_SLOT: U256 = U256::from_limbs([5, 0, 0, 0]);
+
+/// `_latestIndex` there. A registry writes it and the three after it only in stored mode.
+pub const ANCHORING_LATEST_INDEX_SLOT: U256 = U256::from_limbs([6, 0, 0, 0]);
+
+/// `_records` there.
+pub const ANCHORING_RECORDS_SLOT: U256 = U256::from_limbs([7, 0, 0, 0]);
+
+/// `_recordIdByChecksum` there.
+pub const ANCHORING_RECORD_ID_BY_CHECKSUM_SLOT: U256 = U256::from_limbs([8, 0, 0, 0]);
+
+/// `_registriesByChecksum` there.
+pub const ANCHORING_REGISTRIES_BY_CHECKSUM_SLOT: U256 = U256::from_limbs([9, 0, 0, 0]);
+
+/// `_tree` in the layout of the build that keeps it: its leaf count, and above it the block of
+/// its first leaf.
+pub const ANCHORING_TREE_SLOT: U256 = U256::from_limbs([12, 0, 0, 0]);
+
+/// The tree's peak of height 0; the others follow.
+pub const ANCHORING_PEAKS_SLOT: U256 = U256::from_limbs([13, 0, 0, 0]);
+
 /// The ERC-1967 proxy T12 puts over the launch build once the implementation is deployed: solady's,
 /// `layout/proxy.bin`.
 pub const T12_ANCHORING_PROXY_RUNTIME: Bytes =
