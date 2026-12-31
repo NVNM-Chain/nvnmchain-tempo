@@ -72,7 +72,10 @@ use reth_ethereum::{chainspec::EthChainSpec as _, cli::Commands};
 use reth_network_api::Peers;
 use reth_node_builder::{NodeHandle, WithLaunchContext};
 use std::{sync::Arc, thread, time::Duration};
-use tempo_anchoring_index::{AnchoringApiServer, AnchoringRpc};
+use tempo_anchoring_index::{
+    AnchoringApiServer, AnchoringRpc,
+    record::{RecordsApiServer, RecordsRpc},
+};
 use tempo_chainspec::{
     hardfork::TempoHardfork,
     spec::{DEV, TempoChainSpec},
@@ -633,16 +636,16 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
             url => Some(url.to_string()),
         };
 
+        let datadir = builder
+            .config()
+            .datadir
+            .clone()
+            .resolve_datadir(builder.config().chain.chain());
         // One open for both halves: the ExEx that fills the index and the RPC that reads it.
         let (name_index_store, name_index_reader) = args
             .anchoring_index
             .enabled
             .then(|| {
-                let datadir = builder
-                    .config()
-                    .datadir
-                    .clone()
-                    .resolve_datadir(builder.config().chain.chain());
                 tempo_anchoring_index::open_store(
                     datadir.data_dir(),
                     args.anchoring_index.path.clone(),
@@ -652,6 +655,20 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
             })
             .transpose()
             .wrap_err("failed to open the anchoring name index")?
+            .unzip();
+        let (record_index_store, record_index_reader) = args
+            .anchoring_index
+            .records
+            .then(|| {
+                tempo_anchoring_index::record::open(
+                    datadir.data_dir(),
+                    args.anchoring_index.records_path.clone(),
+                    chain_id,
+                    ANCHORING_ADDRESS,
+                )
+            })
+            .transpose()
+            .wrap_err("failed to open the anchoring record index")?
             .unzip();
 
         let tempo_node = overrides.apply_tempo_node({
@@ -693,6 +710,19 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
                         "anchoring-name-index",
                         move |ctx| async move {
                             Ok(tempo_anchoring_index::exex::run(
+                                ctx,
+                                store,
+                                ANCHORING_ADDRESS,
+                            ))
+                        },
+                    ),
+                    None => builder,
+                };
+                let builder = match record_index_store {
+                    Some(store) => builder.install_exex(
+                        "anchoring-record-index",
+                        move |ctx| async move {
+                            Ok(tempo_anchoring_index::record::exex::run(
                                 ctx,
                                 store,
                                 ANCHORING_ADDRESS,
@@ -757,6 +787,13 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
                         );
                         ctx.modules.merge_configured(anchoring.into_rpc())
                             .wrap_err("failed to register anchoring rpc module")?;
+                    }
+
+                    if let Some(index) = record_index_reader {
+                        let records =
+                            RecordsRpc::new(ctx.provider().clone(), index, ANCHORING_ADDRESS);
+                        ctx.modules.merge_configured(records.into_rpc())
+                            .wrap_err("failed to register anchoring records rpc module")?;
                     }
 
                     Ok(())

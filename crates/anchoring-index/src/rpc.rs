@@ -92,6 +92,14 @@ impl<Provider> AnchoringRpc<Provider> {
     }
 }
 
+/// How many rows a page holds.
+pub(crate) fn page_limit(limit: Option<u64>) -> usize {
+    match limit.unwrap_or(DEFAULT_LIMIT) {
+        0 => DEFAULT_LIMIT as usize,
+        limit => limit.min(MAX_LIMIT) as usize,
+    }
+}
+
 impl<Provider: StateProviderFactory> AnchoringRpc<Provider> {
     fn search(&self, params: SearchParams) -> RpcResult<SearchResponse> {
         if params.name.is_empty() {
@@ -124,10 +132,7 @@ impl<Provider: StateProviderFactory> AnchoringRpc<Provider> {
             .map(|key| <[u8; 8]>::try_from(key.as_ref()).map(u64::from_be_bytes))
             .transpose()
             .map_err(|_| invalid_params_rpc_err("invalid pagination key"))?;
-        let limit = match params.limit.unwrap_or(DEFAULT_LIMIT) {
-            0 => DEFAULT_LIMIT,
-            limit => limit.min(MAX_LIMIT),
-        } as usize;
+        let limit = page_limit(params.limit);
         let offset = params.offset as usize;
 
         // The page and the match after it, which is the next key.
@@ -191,7 +196,7 @@ where
 }
 
 /// RocksDB and the state provider both block; the RPC threads answer every other method.
-async fn blocking<T, F>(work: F) -> RpcResult<T>
+pub(crate) async fn blocking<T, F>(work: F) -> RpcResult<T>
 where
     F: FnOnce() -> RpcResult<T> + Send + 'static,
     T: Send + 'static,
@@ -201,7 +206,7 @@ where
         .map_err(|error| internal_rpc_err(error.to_string()))?
 }
 
-fn internal(error: impl std::fmt::Display) -> jsonrpsee::types::ErrorObjectOwned {
+pub(crate) fn internal(error: impl std::fmt::Display) -> jsonrpsee::types::ErrorObjectOwned {
     internal_rpc_err(error.to_string())
 }
 
