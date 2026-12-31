@@ -633,16 +633,16 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
             url => Some(url.to_string()),
         };
 
+        let datadir = builder
+            .config()
+            .datadir
+            .clone()
+            .resolve_datadir(builder.config().chain.chain());
         // One open for both halves: the ExEx that fills the index and the RPC that reads it.
         let (name_index_store, name_index_reader) = args
             .anchoring_index
             .enabled
             .then(|| {
-                let datadir = builder
-                    .config()
-                    .datadir
-                    .clone()
-                    .resolve_datadir(builder.config().chain.chain());
                 tempo_anchoring_index::open_store(
                     datadir.data_dir(),
                     args.anchoring_index.path.clone(),
@@ -653,6 +653,20 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
             .transpose()
             .wrap_err("failed to open the anchoring name index")?
             .unzip();
+        // The other index answers calls itself, through the contract's own `records`.
+        let content_index_store = args
+            .anchoring_index
+            .content
+            .then(|| {
+                tempo_anchoring_index::content::open(
+                    datadir.data_dir(),
+                    args.anchoring_index.content_path.clone(),
+                    chain_id,
+                    ANCHORING_ADDRESS,
+                )
+            })
+            .transpose()
+            .wrap_err("failed to open the anchoring content index")?;
 
         let tempo_node = overrides.apply_tempo_node({
             let node = TempoNode::new(&args.node_args, validator_key);
@@ -693,6 +707,19 @@ pub fn tempo_main_with(mut overrides: TempoOverrides) -> eyre::Result<()> {
                         "anchoring-name-index",
                         move |ctx| async move {
                             Ok(tempo_anchoring_index::exex::run(
+                                ctx,
+                                store,
+                                ANCHORING_ADDRESS,
+                            ))
+                        },
+                    ),
+                    None => builder,
+                };
+                let builder = match content_index_store {
+                    Some(store) => builder.install_exex(
+                        "anchoring-content-index",
+                        move |ctx| async move {
+                            Ok(tempo_anchoring_index::content::exex::run(
                                 ctx,
                                 store,
                                 ANCHORING_ADDRESS,
